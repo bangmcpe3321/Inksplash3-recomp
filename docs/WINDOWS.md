@@ -5,6 +5,31 @@ renderer shims, with Clang targeting the MSVC ABI. The Linux build/container is 
 legally dumped **matching** Splatoon 3 ExeFS and merged RomFS; this repository does not extract,
 distribute, or include game data or keys.
 
+## Windows controls and tutorial
+
+PC controls are enabled by default (`TOTK_PC_INPUT=0` selects the older mapping).
+Click inside the game to capture the mouse; Escape releases it. Alt-tab, moving or
+closing the window also releases capture. WASD moves, mouse motion aims, left click
+fires, right click or Shift enters swim form, Space jumps, F throws a bomb, Y resets
+the camera, and Enter/E confirms. J/L and I/K also move the camera. Gamepad input
+remains available when the mouse is idle. `TOTK_MOUSE_SENS` adjusts mouse sensitivity
+(default 2). Native mouse behavior still needs live gameplay verification.
+
+Splatoon 3 tutorial skipping is not implemented. The inherited `TOTK_SKIP_OPENING`
+option targets TotK assets and does not skip this game's tutorial.
+
+## Rendering corrections
+
+The samples-passed query path publishes real results before subsequent commands
+consume their guest-memory reports. Deferring publication caused the world paint
+map to remain empty; the conservative submit/wait boundary restores nonzero paint
+data. This adds submission overhead; full firing and wall-swimming validation
+remain separate checks. Requested fences are waited by default, and first-use
+shader/pipeline compilation completes before one-shot draws or compute dispatches.
+
+Compatible cube textures now supply cube-array views instead of black fallback
+textures, restoring environment lighting. The user confirmed the corrected shadows.
+
 ## Prerequisites
 
 - 64-bit Windows, Visual Studio C++ tools with Clang and the Windows SDK, Python 3, CMake, Ninja,
@@ -86,6 +111,32 @@ At the user's request, the v12.0.0 build was launched interactively and reached 
 six-axis samples; the user reported gyro response was better. Residual drift has not been confirmed
 eliminated. This does not establish complete v12.0.0
 compatibility; the earlier v11.2.0 runtime results below do not establish v12.0.0 compatibility.
+
+## Local DLC installs
+
+The Windows runtime enumerates imported Splatoon 3 DLC from `TOTK_DLC`, defaulting
+to `dlc` beside the configured RomFS directory. Each entry has its own
+`<index>/romfs` tree. A completed `installed.tsv` catalog starts with
+`Inksplash3-DLC-1`, followed by rows containing the decimal index, hexadecimal
+title ID and decimal version. Publish that catalog only after verifying the
+package CNMT, application ID, content SHA256 and extracted RomFS integrity.
+The DLC stays separate from the base/update RomFS and player saves.
+
+`CountAddOnContent` and `ListAddOnContent` now report completed installations;
+`QueryMountAddOnContentCacheSize` and `MountAddOnContent` resolve those same
+entries. Missing or incomplete entries are omitted, and DLC mounts reject writes.
+The tests exercise pagination, invalid catalog rows, missing content, mount
+replacement, real file reads and attempts to modify a read-only mount.
+
+The local v12.0.0 work tree has imported Battle Boosting Bonuses (index 100,
+version 0), Inkopolis (101, version 393216) and Side Order (102, version 131072).
+All three archives passed content hashes and RomFS integrity checks. Runtime
+enumeration and asset reads were tested against the installed files. This does
+not yet establish that Inkopolis or Side Order gameplay works in the port.
+
+The native Vulkan build and all 16 Windows build, shader, input, mutex and DLC
+tests pass. DLC enumeration, mounts and asset reads also pass against the three
+locally imported trees. No DLC files, keys or saves are included in this repository.
 
 ## v11.2.0 verification scope
 

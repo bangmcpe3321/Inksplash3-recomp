@@ -206,13 +206,14 @@ static void sync_wait_body(Cpu *c) {  // NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED
     if (getenv("LARECOMP_LOG_SYNC") && n++ % 60 == 0) LOG("[nvn] SyncWait #%llu (lr %llx)\n", (unsigned long long)n, c->x[30]);
     static int whole = -1;  // LARECOMP_SYNC_ALL=1: old behaviour, wait for all submitted work
     if (whole < 0) whole = getenv("LARECOMP_SYNC_ALL") ? 1 : 0;
-    // SyncWait lag (default on since 2026-10-17; LARECOMP_SYNC_LAG=0 = wait for the fence itself): wait for the render thread to
+    // LARECOMP_SYNC_LAG=1 is an opt-in TotK performance experiment: wait for the render thread to
     // pass this fence (the game's command memory is then consumed) but for the GPU only up to this sync's PREVIOUS fence. TotK's
     // frame loop (main 0xa91f98) waits for the fence of the frame it just submitted: on the Deck that wait was 9.6 ms/frame when
     // cloudy (age 1.3 ms), serialising GPU and CPU. d33 (Deck): 2 cloud draws/frame 49.8 fps with lag, 1 cloud draw 35 fps
-    // without; frame shots equal. One frame more of GPU latency; relies on the game's CPU-written GPU data being double-buffered.
+    // without; frame shots equal. This does not satisfy the requested fence and cannot be assumed safe for Splatoon 3's
+    // paint/readback jobs. Default to waiting for that fence, including its GPU writes and completed counter reports.
     static int lag = -1;
-    if (lag < 0) { const char *e = getenv("LARECOMP_SYNC_LAG"); lag = !(e && *e == '0'); if (!lag) LOG("[nvn] SyncWait lag off (LARECOMP_SYNC_LAG=0)\n"); }
+    if (lag < 0) { const char *e = getenv("LARECOMP_SYNC_LAG"); lag = e && *e == '1'; LOG("[nvn] SyncWait lag %s\n", lag ? "on (explicit experiment)" : "off (wait for requested fence)"); }
     if (backend_async_on()) {   // the render thread assigns the fence's submission when the queue reaches it
         NvnSync *s = sync_of(A(0));
         backend_async_wait(flush || whole ? 0 : s->ticket);
@@ -506,6 +507,7 @@ static NvnTexture *texture_from_builder(uint64_t b) {
     t->ds_mode = G(uint32_t, b, 0x2C);
     t->stride = G(uint64_t, b, 0x30);
     uint64_t pool = G(uint64_t, b, 0x38);
+    t->pool_guest = pool;
     t->pool = pool ? HOST(NvnPool, pool) : NULL;
     t->pool_offset = G(uint64_t, b, 0x40);
     t->addr = t->pool ? t->pool->storage + t->pool_offset : 0;
@@ -528,8 +530,8 @@ NVN(nvnTextureInitialize) {
             char key[48];
             snprintf(key, sizeof key, "%xx%ux%u", t->format, t->width, t->height);
             for (const char *q = filt; *q;) {
-                const char *c = strchr(q, ',');
-                size_t n = c ? (size_t)(c - q) : strlen(q);
+                const char *comma = strchr(q, ',');
+                size_t n = comma ? (size_t)(comma - q) : strlen(q);
                 if (n == strlen(key) && !strncmp(q, key, n)) {
                     extern void tex_watch_add(uint64_t addr, uint64_t size);
                     tex_watch_add(t->addr, tegra_total_size(&t->layout));
@@ -537,9 +539,21 @@ NVN(nvnTextureInitialize) {
                         key, (unsigned long long)t->addr, t->flags, t->target, t->levels, (unsigned long long)t->stride,
                         t->layout.block_height_log2, t->layout.block_depth_log2, t->layout.layers,
                         (unsigned long long)tegra_total_size(&t->layout), t->label);
+                    if (getenv("TOTK_TRACE_PAINT_PRODUCER")) {
+                        extern bool rt_readable_c(uint64_t addr, uint64_t size);
+                        LOG("[paint-init] guest=%llx lr=%llx chain:", (unsigned long long)A(0), (unsigned long long)c->x[30]);
+                        uint64_t fp = c->x[29];
+                        for (int depth = 0; depth < 12 && !(fp & 7) && rt_readable_c(fp, 16); depth++) {
+                            uint64_t next = G(uint64_t, fp, 0), lr = G(uint64_t, fp, 8);
+                            LOG(" %llx", (unsigned long long)lr);
+                            if (next <= fp) break;
+                            fp = next;
+                        }
+                        LOG("\n");
+                    }
                     break;
                 }
-                q += n + (c ? 1 : 0);
+                q += n + (comma ? 1 : 0);
             }
         }
     }
@@ -656,7 +670,14 @@ NVN(nvnTextureGetSwizzle) { for (int i = 0; i < 4; i++) *(uint32_t *)AP(1 + i) =
 NVN(nvnTextureGetDepthStencilMode) { RET(TEX->ds_mode); }
 NVN(nvnTextureGetStride) { RET(TEX->stride); }
 NVN(nvnTextureGetTextureAddress) { RET(TEX->addr); }
-NVN(nvnTextureGetMemoryPool) { RET(0); }
+NVN(nvnTextureGetMemoryPool) {
+    NvnTexture *t = TEX;
+    if (getenv("TOTK_TRACE_PAINT_PRODUCER"))
+        LOG("[texture-pool] object=%llx storage=%llx size=%ux%u pool=%llx offset=%llx\n",
+            (unsigned long long)A(0), (unsigned long long)t->addr, t->width, t->height,
+            (unsigned long long)t->pool_guest, (unsigned long long)t->pool_offset);
+    RET(t->pool_guest);
+}
 NVN(nvnTextureGetMemoryOffset) { RET(TEX->pool_offset); }
 NVN(nvnTextureGetStorageSize) { RET(tegra_total_size(&TEX->layout)); }
 NVN(nvnTextureGetDebugID) { RET(TEX->debug_id); }

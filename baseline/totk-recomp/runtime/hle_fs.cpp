@@ -2,6 +2,7 @@
 // HLE: nn::fs on host folders. Mount name -> host dir: the rom mount -> extract/romfs (read-only),
 // save/cache/temporary storage -> userdata/<kind>. Paths are "<mount>:/a/b".
 #include "hle.h"
+#include "dlc_catalog.h"
 #include <windows.h>
 #include <cstdio>
 #include <string>
@@ -43,6 +44,7 @@ static const u32 kOk = 0, kPathNotFound = 0x202, kPathExists = 0x402, kOutOfRang
 
 static std::mutex g_fs_mtx;
 static std::unordered_map<std::string, std::string> g_mounts;       // name -> host dir
+static std::set<std::string> g_readonly_mounts;
 static bool g_trace_fs = getenv("TOTK_TRACE_FS") != nullptr;
 static int g_open_logged;
 static std::atomic<u64> g_rd_bytes{0}, g_rd_calls{0}, g_opens_ok{0};
@@ -102,12 +104,20 @@ static void ci_fix(std::string& p) { struct stat st; if (stat(p.c_str(), &st) !=
 #ifdef _WIN32
 static void ci_fix(std::string&) {}   // (NTFS is case-insensitive)
 #endif
-static bool host_path(const char* p, std::string* out) {
+static bool host_path(const char* p, std::string* out, bool writing = false) {
     std::string s = p; size_t k = s.find(':');
     if (k == std::string::npos) return false;
     std::lock_guard<std::mutex> l(g_fs_mtx);
     auto it = g_mounts.find(s.substr(0, k));
     if (it == g_mounts.end()) return false;
+    if (g_readonly_mounts.count(it->first)) {
+        if (writing) return false;
+        std::string rel = s.substr(k + 1);
+        std::replace(rel.begin(), rel.end(), '\\', '/');
+        // DLC paths stay inside their own mount, including on Windows.
+        for (const auto& component : fsys::path(rel))
+            if (component == ".." || component.string().find(':') != std::string::npos) return false;
+    }
     *out = it->second + s.substr(k + 1);
     static const bool no_overlay = getenv("TOTK_NO_OVERLAY") != nullptr;   // A/B: run on the pristine romfs
     std::string rel = s.substr(k + 1);
@@ -181,10 +191,45 @@ static bool host_path(const char* p, std::string* out) {
     return true;
 }
 bool hle_fs_host_path(const char* p, std::string* out) { bool r = host_path(p, out); if (r) ci_fix(*out); return r; }   // hle_movie.cpp (movie files)
-static void mount(const char* name, const std::string& dir) {
-    fsys::create_directories(widen(dir));
+static void mount(const char* name, const std::string& dir, bool readonly = false) {
+    if (!readonly) fsys::create_directories(widen(dir));
     std::lock_guard<std::mutex> l(g_fs_mtx); g_mounts[name] = dir;
+    if (readonly) g_readonly_mounts.insert(name); else g_readonly_mounts.erase(name);
     printf("[fs] mount %s: -> %s\n", name, dir.c_str());
+}
+
+static const std::vector<DlcEntry>& installed_dlc() {
+    static const auto entries = [] {
+        std::string root = env_or("TOTK_DLC", fsys::path(kRomStr).parent_path().string() + "/dlc");
+        auto found = load_dlc_catalog(root);
+        printf("[aoc] %zu installed add-ons in %s\n", found.size(), root.c_str());
+        for (const auto& e : found) printf("[aoc] index=%d version=%u\n", e.index, e.version);
+        return found;
+    }();
+    return entries;
+}
+static const DlcEntry* find_dlc(int index) {
+    for (const auto& entry : installed_dlc()) if (entry.index == index) return &entry;
+    return nullptr;
+}
+HLE_AS(aoc_CountAddOnContent, "_ZN2nn3aoc17CountAddOnContentEv") { c->x[0] = installed_dlc().size(); }
+HLE_AS(aoc_ListAddOnContent, "_ZN2nn3aoc16ListAddOnContentEPiii") {
+    auto& entries = installed_dlc();
+    int offset = (s32)c->x[1], capacity = (s32)c->x[2], count = 0;
+    if (c->x[0] && offset >= 0 && capacity > 0)
+        for (size_t i = (size_t)offset; i < entries.size() && count < capacity; ++i)
+            ((s32*)c->x[0])[count++] = entries[i].index;
+    c->x[0] = count;
+}
+HLE_AS(fs_QueryMountAddOnContentCacheSize, "_ZN2nn2fs31QueryMountAddOnContentCacheSizeEPmi") {
+    if (!find_dlc((s32)c->x[1])) { c->x[0] = kPathNotFound; return; }
+    // Match the RomFS cache's minimum allocation; no guest cache is used by host IO.
+    *(u64*)c->x[0] = 0x1000; c->x[0] = kOk;
+}
+HLE_AS(fs_MountAddOnContent, "_ZN2nn2fs17MountAddOnContentEPKciPvm") {
+    auto* entry = find_dlc((s32)c->x[1]);
+    if (!entry) { c->x[0] = kPathNotFound; return; }
+    mount((const char*)c->x[0], entry->romfs, true); c->x[0] = kOk;
 }
 
 // ---- handles
@@ -222,13 +267,13 @@ HLE_AS(fs_DeleteCacheStorage, "_ZN2nn2fs18DeleteCacheStorageEi") { c->x[0] = 0; 
 HLE_AS(fs_OpenCacheStorageList, "_ZN2nn2fs20OpenCacheStorageListEPNS0_22CacheStorageListHandleE") { *(u64*)c->x[0] = 1; c->x[0] = 0; }
 HLE_AS(fs_ReadCacheStorageList, "_ZN2nn2fs20ReadCacheStorageListEPiPNS0_16CacheStorageInfoENS0_22CacheStorageListHandleEi") { *(s32*)c->x[0] = 0; c->x[0] = 0; }
 HLE_AS(fs_CloseCacheStorageList, "_ZN2nn2fs21CloseCacheStorageListENS0_22CacheStorageListHandleE") { }
-HLE_AS(fs_Unmount, "_ZN2nn2fs7UnmountEPKc") { std::lock_guard<std::mutex> l(g_fs_mtx); g_mounts.erase((const char*)c->x[0]); }
+HLE_AS(fs_Unmount, "_ZN2nn2fs7UnmountEPKc") { std::lock_guard<std::mutex> l(g_fs_mtx); g_mounts.erase((const char*)c->x[0]); g_readonly_mounts.erase((const char*)c->x[0]); }
 HLE_AS(fs_Commit, "_ZN2nn2fs6CommitEPKc") { c->x[0] = 0; }
 HLE_AS(fs_SetPriorityOnCurrentThread, "_ZN2nn2fs26SetPriorityOnCurrentThreadENS0_8PriorityE") { }
 
 HLE_AS(fs_OpenFile, "_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci") {
     const char* p = (const char*)c->x[1]; int mode = (int)c->x[2]; std::string hp;
-    if (!host_path(p, &hp)) { printf("[fs] OpenFile %s: unknown mount\n", p); c->x[0] = kPathNotFound; return; }
+    if (!host_path(p, &hp, (mode & 2) != 0)) { printf("[fs] OpenFile %s: unknown or read-only mount\n", p); c->x[0] = kPathNotFound; return; }
 #ifdef _WIN32
     DWORD acc = GENERIC_READ | ((mode & 2) ? GENERIC_WRITE : 0);
     HANDLE h = CreateFileW(widen(hp).c_str(), acc, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -357,7 +402,7 @@ HLE_AS(fs_GetEntryType, "_ZN2nn2fs12GetEntryTypeEPNS0_18DirectoryEntryTypeEPKc")
     *(u32*)c->x[0] = fsys::is_directory(st) ? 0 : 1; c->x[0] = 0;
 }
 HLE_AS(fs_CreateFile, "_ZN2nn2fs10CreateFileEPKcl") {
-    std::string hp; if (!host_path((const char*)c->x[0], &hp)) { c->x[0] = kPathNotFound; return; }
+    std::string hp; if (!host_path((const char*)c->x[0], &hp, true)) { c->x[0] = kPathNotFound; return; }
 #ifdef _WIN32
     HANDLE h = CreateFileW(widen(hp).c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) { c->x[0] = GetLastError() == ERROR_FILE_EXISTS ? kPathExists : kPathNotFound; return; }
@@ -371,20 +416,20 @@ HLE_AS(fs_CreateFile, "_ZN2nn2fs10CreateFileEPKcl") {
 #endif
 }
 HLE_AS(fs_DeleteFile, "_ZN2nn2fs10DeleteFileEPKc") {
-    std::string hp; std::error_code ec; if (!host_path((const char*)c->x[0], &hp)) { c->x[0] = kPathNotFound; return; }
+    std::string hp; std::error_code ec; if (!host_path((const char*)c->x[0], &hp, true)) { c->x[0] = kPathNotFound; return; }
     c->x[0] = fsys::remove(widen(hp), ec) ? 0 : kPathNotFound;
 }
 HLE_AS(fs_RenameFile, "_ZN2nn2fs10RenameFileEPKcS2_") {
     std::string a, b; std::error_code ec;
-    if (!host_path((const char*)c->x[0], &a) || !host_path((const char*)c->x[1], &b)) { c->x[0] = kPathNotFound; return; }
+    if (!host_path((const char*)c->x[0], &a, true) || !host_path((const char*)c->x[1], &b, true)) { c->x[0] = kPathNotFound; return; }
     fsys::rename(widen(a), widen(b), ec); c->x[0] = fs_err(ec);
 }
 HLE_AS(fs_CreateDirectory, "_ZN2nn2fs15CreateDirectoryEPKc") {
-    std::string hp; std::error_code ec; if (!host_path((const char*)c->x[0], &hp)) { c->x[0] = kPathNotFound; return; }
+    std::string hp; std::error_code ec; if (!host_path((const char*)c->x[0], &hp, true)) { c->x[0] = kPathNotFound; return; }
     c->x[0] = fsys::create_directory(widen(hp), ec) ? 0 : (ec ? kPathNotFound : kPathExists);
 }
 HLE_AS(fs_DeleteDirectoryRecursively, "_ZN2nn2fs26DeleteDirectoryRecursivelyEPKc") {
-    std::string hp; std::error_code ec; if (!host_path((const char*)c->x[0], &hp)) { c->x[0] = kPathNotFound; return; }
+    std::string hp; std::error_code ec; if (!host_path((const char*)c->x[0], &hp, true)) { c->x[0] = kPathNotFound; return; }
     if (hp.rfind(kRomDir, 0) == 0) { c->x[0] = kUnsupported; return; }      // never touch the extracted romfs
     fsys::remove_all(widen(hp), ec); c->x[0] = fs_err(ec);
 }

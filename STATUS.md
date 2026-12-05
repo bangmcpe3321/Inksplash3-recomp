@@ -2,6 +2,27 @@
 
 Updated as milestones land. Every claim links to a log or a measurement.
 
+## Windows runtime corrections (2026-12-05)
+
+- The missing tutorial ink regression came from deferred publication of real GPU
+  sample-query reports. Publishing before later command consumers restores writes
+  to the 3200-square paint map: seven readbacks included nonzero R/G coverage up to
+  24,697/50,828 pixels, with 81,569 completed real reports and no validation errors.
+  Full firing and wall-swimming remain unverified; the conservative flush can add
+  submission overhead. No fabricated counts or copies between paint maps are used.
+- Cube-array texture views restore environment lighting; the user confirmed the
+  shadows look correct. First-use shader work waits for compilation, and sync waits
+  satisfy the requested fence by default. SDK mutex imports now provide host locking
+  without overwriting adjacent guest globals.
+- Native Windows mouse capture, aiming, firing and PC button mappings are implemented.
+  Mouse state tests pass; physical aiming/firing still needs a gameplay check.
+  Splatoon 3 tutorial skipping is not implemented.
+- Locally supplied Battle Boosting Bonuses, Inkopolis and Side Order packages passed
+  content hash and RomFS integrity verification. DLC enumeration, read-only mounts
+  and asset reads pass against the imported files; DLC gameplay remains unverified.
+- The native Vulkan executable builds, and all 16 Windows tests pass. See
+  [`docs/WINDOWS.md`](docs/WINDOWS.md) for controls, DLC layout and verification limits.
+
 ## Milestones
 
 | # | Milestone | State |

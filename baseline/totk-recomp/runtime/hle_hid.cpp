@@ -4,6 +4,8 @@
 // TOTK_PRESS script; see host_input().
 #include "hle.h"
 #include "hid_gyro_cal.h"
+#include "host_mouse.h"
+#include "mouse_aim.h"
 #include <chrono>
 #include <windows.h>
 #ifndef _WIN32
@@ -914,16 +916,41 @@ static void skip_restart() {
 }
 #endif
 #ifdef _WIN32
+static std::atomic<HostMouseReader> g_host_mouse_reader{nullptr};
+extern "C" void host_mouse_set_reader(HostMouseReader reader) { g_host_mouse_reader.store(reader, std::memory_order_release); }
+extern "C" int host_mouse_read(int* dx, int* dy) {
+    HostMouseReader reader = g_host_mouse_reader.load(std::memory_order_acquire);
+    return reader ? reader(dx, dy) : 0;
+}
 static void keyboard_read(HostInput* in) {
+    static MouseAim mouse;
+    static auto last_mouse = std::chrono::steady_clock::now();
     DWORD pid = 0;
     HWND fg = GetForegroundWindow();
-    if (!fg || !GetWindowThreadProcessId(fg, &pid) || pid != GetCurrentProcessId()) return;   // game window not in front
+    if (!fg || !GetWindowThreadProcessId(fg, &pid) || pid != GetCurrentProcessId()) { mouse.reset(); return; }
     auto down = [](int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; };
+    static const bool pc = !getenv("TOTK_PC_INPUT") || strcmp(getenv("TOTK_PC_INPUT"), "0") != 0;
     static const struct { int vk; u64 b; } keys[] = {
         {VK_SPACE, BtnX}, {VK_SHIFT, BtnB}, {VK_BACK, BtnB}, {'E', BtnA}, {VK_RETURN, BtnA}, {'F', BtnY}, {'Q', BtnL},
         {'R', BtnR}, {'Z', BtnZL}, {'C', BtnZR}, {'V', BtnLS}, {'G', BtnRS}, {VK_ESCAPE, BtnPlus}, {'M', BtnMinus},
         {'1', BtnLeft}, {'2', BtnUp}, {'3', BtnRight}, {'4', BtnDown}};
-    for (auto& k : keys) if (down(k.vk)) in->buttons |= k.b;
+    if (pc) {
+        static const struct { int vk; u64 b; } pc_keys[] = {
+            {VK_SPACE, BtnB}, {VK_SHIFT, BtnZL}, {'F', BtnR}, {'E', BtnA}, {VK_RETURN, BtnA},
+            {'Q', BtnL}, {'V', BtnLS}, {'G', BtnRS}, {VK_ESCAPE, BtnPlus}, {'M', BtnMinus},
+            {VK_UP, BtnUp}, {VK_DOWN, BtnDown}, {VK_LEFT, BtnLeft}, {VK_RIGHT, BtnRight}, {'Y', BtnY}};
+        for (auto& k : pc_keys) if (down(k.vk)) in->buttons |= k.b;
+        int dx = 0, dy = 0;
+        auto now_mouse = std::chrono::steady_clock::now();
+        double dt = std::chrono::duration<double>(now_mouse - last_mouse).count();
+        last_mouse = now_mouse;
+        if (host_mouse_read(&dx, &dy)) {
+            if (down(VK_LBUTTON)) in->buttons |= BtnZR;
+            if (down(VK_RBUTTON)) in->buttons |= BtnZL;
+            static const float sensitivity = getenv("TOTK_MOUSE_SENS") ? (float)atof(getenv("TOTK_MOUSE_SENS")) : 2;
+            mouse.update(dx, dy, dt, sensitivity, in->rx, in->ry);
+        } else mouse.reset();
+    } else for (auto& k : keys) if (down(k.vk)) in->buttons |= k.b;
     // F9: capture the next frame (pass dumps + [draw] log, as LARECOMP_DEBUG_FRAME does), for bugs seen while playing
     static bool f9_was = false;
     bool f9 = down(VK_F9);
@@ -936,7 +963,8 @@ static void keyboard_read(HostInput* in) {
     g_f10_down = down(VK_F10);   // Graphics menu (hle_osd.cpp)
     auto axis = [&](int neg, int pos, int neg2, int pos2) { return (down(pos) || down(pos2) ? 1 : 0) - (down(neg) || down(neg2) ? 1 : 0); };
     int mx = axis('A', 'D', 0, 0), my = axis('S', 'W', 0, 0);
-    int cx = axis(VK_LEFT, VK_RIGHT, 'J', 'L'), cy = axis(VK_DOWN, VK_UP, 'K', 'I');
+    int cx = pc ? axis('J', 'L', 0, 0) : axis(VK_LEFT, VK_RIGHT, 'J', 'L');
+    int cy = pc ? axis('K', 'I', 0, 0) : axis(VK_DOWN, VK_UP, 'K', 'I');
     float walk = down(VK_CONTROL) ? 0.45f : 1.0f;
     if (mx || my) {   // keys win over the pad stick while held
         float k = 32767.0f * walk / sqrtf((float)(mx * mx + my * my));
@@ -1081,10 +1109,11 @@ static HostInput host_input() {
         last_ms = now;
         last_t = now_t;
         HostInput in = {};
-        pad_read(&in);
-        hidpad_read(&in);
+        // Opt-in test isolation: deterministic scripted captures must not merge physical pad input.
+        static const bool test_input_only = getenv("TOTK_TEST_INPUT_ONLY") != nullptr;
+        if (!test_input_only) { pad_read(&in); hidpad_read(&in); }
         g_f2_down = false;
-        keyboard_read(&in);
+        if (!test_input_only) keyboard_read(&in);
         vpad_poll(); vpad_merge(in);   // host sequencer (TOTK_PAD_FILE)
         // Graphics menu (hle_osd.cpp): L3 + R3 or F10; while it is open the game sees no input
         if (osd_menu_input(in.buttons | scripted_buttons(), g_f10_down)) in = {};

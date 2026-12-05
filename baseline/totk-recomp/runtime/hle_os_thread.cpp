@@ -386,6 +386,25 @@ static HMutex* mtx_get(u64 a) {
 }
 static void mtx_lock(HMutex* m) { m->m.lock(); m->owner = GetCurrentThreadId(); m->depth++; }
 static void mtx_unlock(HMutex* m) { if (--m->depth == 0) m->owner = 0; m->m.unlock(); }
+// SdkMutexType is a small, statically initialized SDK critical section, not MutexType.
+// Keep its host lock entirely in the registry: the MutexType inline cache at guest+0x18
+// would overwrite adjacent globals. These imports must not fall through to no-op stubs.
+struct HSdkMutex { std::mutex m; std::atomic<DWORD> owner{0}; };
+static Registry<HSdkMutex> g_sdk_mutex;
+HLE_AS(os_SdkMutexLock, "_ZN2nn2os12SdkMutexType4LockEv") {
+    HSdkMutex* m = g_sdk_mutex.get(c->x[0]);
+    if (m->owner.load(std::memory_order_relaxed) == GetCurrentThreadId())
+        rt_trap(c, c->x[30], "SdkMutexType::Lock: recursive lock");
+    m->m.lock();
+    m->owner.store(GetCurrentThreadId(), std::memory_order_relaxed);
+}
+HLE_AS(os_SdkMutexUnlock, "_ZN2nn2os12SdkMutexType6UnlockEv") {
+    HSdkMutex* m = g_sdk_mutex.get(c->x[0]);
+    if (m->owner.load(std::memory_order_relaxed) != GetCurrentThreadId())
+        rt_trap(c, c->x[30], "SdkMutexType::Unlock: not the owner");
+    m->owner.store(0, std::memory_order_relaxed);
+    m->m.unlock();
+}
 HLE_AS(os_InitializeMutex, "_ZN2nn2os15InitializeMutexEPNS0_9MutexTypeEbi") { g_mutex.reset(c->x[0]); mtx_get(c->x[0]); }
 HLE_AS(os_FinalizeMutex, "_ZN2nn2os13FinalizeMutexEPNS0_9MutexTypeE") { }
 HLE_AS(os_LockMutex, "_ZN2nn2os9LockMutexEPNS0_9MutexTypeE") { mtx_lock(mtx_get(c->x[0])); }

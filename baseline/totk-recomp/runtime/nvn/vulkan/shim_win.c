@@ -11,11 +11,35 @@
 #include <stdint.h>
 
 #include "../shim/las.h"
+#include "../../host_mouse.h"
 
 struct SDL_Window { HWND hwnd; };
 static SDL_Window g_win;
 static volatile LONG g_quit;
 static char g_err[256] = "";
+static volatile LONG g_mouse_captured, g_mouse_dx, g_mouse_dy;
+static bool g_pc_mouse;
+
+static void mouse_capture(HWND h, bool capture) {
+    if (capture && GetForegroundWindow() != h) return;
+    if (capture == (g_mouse_captured != 0)) return;
+    InterlockedExchange(&g_mouse_captured, capture);
+    InterlockedExchange(&g_mouse_dx, 0); InterlockedExchange(&g_mouse_dy, 0);
+    if (capture) {
+        RECT r; GetClientRect(h, &r);
+        MapWindowPoints(h, NULL, (POINT *)&r, 2);
+        ClipCursor(&r);
+        SetCursor(NULL);
+    } else {
+        ClipCursor(NULL);
+        SetCursor(LoadCursorW(NULL, (LPCWSTR)IDC_ARROW));
+    }
+}
+static int mouse_delta(int *dx, int *dy) {
+    *dx = InterlockedExchange(&g_mouse_dx, 0);
+    *dy = InterlockedExchange(&g_mouse_dy, 0);
+    return g_mouse_captured != 0;
+}
 
 // SDL_SetWindowTitle from the present thread: the text goes through g_title and a posted message, so the window
 // thread sets it while pumping (SetWindowTextW from another thread would block on it)
@@ -57,8 +81,24 @@ bool shim_fps_overlay(void) {
 
 static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
     switch (m) {
+    case WM_INPUT: {
+        RAWINPUT input; UINT size = sizeof input;
+        if (GetRawInputData((HRAWINPUT)l, RID_INPUT, &input, &size, sizeof(RAWINPUTHEADER)) != (UINT)-1 &&
+            g_mouse_captured && input.header.dwType == RIM_TYPEMOUSE && !(input.data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE)) {
+            InterlockedExchangeAdd(&g_mouse_dx, input.data.mouse.lLastX);
+            InterlockedExchangeAdd(&g_mouse_dy, input.data.mouse.lLastY);
+        }
+        break; // DefWindowProc cleans up foreground raw-input messages
+    }
+    case WM_LBUTTONDOWN: if (g_pc_mouse) mouse_capture(h, true); break;
+    case WM_KILLFOCUS: mouse_capture(h, false); break;
+    case WM_ENTERSIZEMOVE: mouse_capture(h, false); break;
+    case WM_MOVE: case WM_SIZE:
+        if (g_mouse_captured) { mouse_capture(h, false); mouse_capture(h, true); }
+        break;
     case WM_TOTK_FULLSCREEN: apply_fullscreen(h, w != 0); return 0;
     case WM_KEYDOWN:
+        if ((w == VK_ESCAPE || w == VK_F10) && !(l & (1 << 30))) mouse_capture(h, false);
         if (w == VK_F11 && !(l & (1 << 30))) { apply_fullscreen(h, !g_fs); return 0; }
         if (w == VK_F3 && !(l & (1 << 30))) { InterlockedExchange(&g_fps_osd, shim_fps_overlay() ? 0 : 1); return 0; }
         break;
@@ -69,7 +109,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (w == '\r') return 0;   // (no beep on Alt+Enter)
         break;
     case WM_SETCURSOR:
-        if (g_fs && LOWORD(l) == HTCLIENT) { SetCursor(NULL); return TRUE; }
+        if ((g_fs || g_mouse_captured) && LOWORD(l) == HTCLIENT) { SetCursor(NULL); return TRUE; }
         break;
     case WM_TOTK_TITLE: {
         wchar_t t[256];
@@ -79,8 +119,8 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
         SetWindowTextW(h, t);
         return 0;
     }
-    case WM_CLOSE: InterlockedExchange(&g_quit, 1); return 0;
-    case WM_DESTROY: PostQuitMessage(0); return 0;
+    case WM_CLOSE: mouse_capture(h, false); InterlockedExchange(&g_quit, 1); return 0;
+    case WM_DESTROY: mouse_capture(h, false); PostQuitMessage(0); return 0;
     }
     return DefWindowProcW(h, m, w, l);
 }
@@ -102,6 +142,15 @@ SDL_Window *SDL_CreateWindow(const char *title, int w, int h, SDL_WindowFlags fl
     g_win.hwnd = CreateWindowExW(0, L"TotKRecomp", wt, style, CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left, r.bottom - r.top,
                                  NULL, NULL, inst, NULL);
     if (!g_win.hwnd) { snprintf(g_err, sizeof g_err, "CreateWindowExW failed (%lu)", GetLastError()); return NULL; }
+    const char *pc = getenv("TOTK_PC_INPUT");
+    g_pc_mouse = !pc || strcmp(pc, "0") != 0;
+    if (g_pc_mouse) {
+        RAWINPUTDEVICE device = {1, 2, 0, g_win.hwnd};
+        if (RegisterRawInputDevices(&device, 1, sizeof device)) {
+            host_mouse_set_reader(mouse_delta);
+            fprintf(stderr, "[hid] Windows mouse: click to capture, Escape to release; LMB fire, RMB/Shift swim\n");
+        } else fprintf(stderr, "[hid] Windows raw mouse registration failed (%lu)\n", GetLastError());
+    }
     // TOTK_NO_FOCUS=1 (tools/run_test.sh; user 2026-10-18 "make sure they open up without focus"): shown behind the other
     // windows, not activated (not minimized: a minimized window has no swapchain extent, so nothing is presented)
     const char *nf = getenv("TOTK_NO_FOCUS");

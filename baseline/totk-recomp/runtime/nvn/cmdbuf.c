@@ -222,6 +222,20 @@ static Snap snap(Cpu *c) {
     return s;
 }
 static CmdRec *record(Cpu *c, uint32_t op, uint32_t extra, Snap *s) {
+    static int trace = -1;
+    if (trace < 0) trace = getenv("TOTK_TRACE_PAINT_PRODUCER") != NULL;
+    if (trace && (op == CMD_DISPATCH || op == CMD_DISPATCH_INDIRECT || op == CMD_BIND_IMAGES ||
+                  op == CMD_COPY_TEXTURE_TO_TEXTURE || op == CMD_COPY_BUFFER_TO_TEXTURE ||
+                  op == CMD_COPY_TEXTURE_TO_BUFFER || op == CMD_COPY_BUFFER_TO_BUFFER || op == CMD_DOWNSAMPLE)) {
+        extern uint64_t nvn_present_count(void);
+        static unsigned count[CMD_COUNT];
+        uint64_t frame = nvn_present_count();
+        if (frame <= 24500 && __atomic_fetch_add(&count[op], 1, __ATOMIC_RELAXED) < 100000)
+            LOG("[paintrec] frame=%llu cb=%llx op=%u lr=%llx args=%llx,%llx,%llx,%llx,%llx,%llx\n",
+                (unsigned long long)frame, (unsigned long long)s->x[0], op, (unsigned long long)c->x[30],
+                (unsigned long long)s->x[1], (unsigned long long)s->x[2], (unsigned long long)s->x[3],
+                (unsigned long long)s->x[4], (unsigned long long)s->x[5], (unsigned long long)s->x[6]);
+    }
     CmdRec *r = rec(c, cb_of(s->x[0]), op, extra);
     memcpy(r->x, s->x + 1, sizeof r->x);
     memcpy(r->f, s->f, sizeof r->f);
@@ -337,6 +351,14 @@ NVN(nvnCommandBufferSetRenderTargets) {
     const uint64_t *colors = (const uint64_t *)(uintptr_t)s.x[2], *views = (const uint64_t *)(uintptr_t)s.x[3];
     for (int i = 0; i < n; i++) {
         rt.tex[i] = colors && colors[i] ? (uint64_t)(uintptr_t)HOST(NvnTexture, colors[i]) : 0;
+        NvnTexture *paint = (NvnTexture *)(uintptr_t)rt.tex[i];
+        if (getenv("TOTK_TRACE_PAINT_PRODUCER") && paint && paint->format == 0xd &&
+            paint->width == paint->height && (paint->width == 1600 || paint->width == 3200)) {
+            extern uint64_t nvn_present_count(void);
+            LOG("[paintrt-record] frame=%llu cb=%llx addr=%llx size=%u lr=%llx\n",
+                (unsigned long long)nvn_present_count(), (unsigned long long)s.x[0],
+                (unsigned long long)paint->addr, paint->width, (unsigned long long)c->x[30]);
+        }
         if (views && views[i]) { rt.has_view[i] = 1; memcpy(&rt.views[i], (void *)(uintptr_t)views[i], sizeof(NvnTextureView)); }
     }
     rt.depth = s.x[4] ? (uint64_t)(uintptr_t)HOST(NvnTexture, s.x[4]) : 0;

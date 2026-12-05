@@ -15,6 +15,8 @@ WINDOWS = ROOT / 'tools' / 'recomp' / 'mkninja_windows.py'
 LINUX = ROOT / 'tools' / 'recomp' / 'mkninja_linux.py'
 TRANSLATOR_TEST = ROOT / 'tools' / 'tests' / 'maxwell_translate.c'
 GYRO_TEST = ROOT / 'tools' / 'tests' / 'windows_gyro.cpp'
+SDK_MUTEX_TEST = ROOT / 'tools' / 'tests' / 'windows_sdk_mutex.cpp'
+MOUSE_AIM_TEST = ROOT / 'tools' / 'tests' / 'windows_mouse_aim.cpp'
 
 
 class WindowsBuildTests(unittest.TestCase):
@@ -215,6 +217,54 @@ class WindowsBuildTests(unittest.TestCase):
                                            capture_output=True, text=True, timeout=60)
                 self.assertEqual(validated.returncode, 0, validated.stdout + validated.stderr)
                 self.assertTrue(spirv.is_file() and spirv.stat().st_size > 0)
+
+    @unittest.skipUnless(os.name == 'nt' and os.environ.get('CXX'),
+                         'requires native Windows Clang')
+    def test_mouse_aim(self):
+        exe = self.work / 'mouse-aim-test.exe'
+        compiled = subprocess.run([
+            os.environ['CXX'], '-std=c++20', '-O2', '-fms-runtime-lib=dll',
+            str(MOUSE_AIM_TEST), '-o', str(exe),
+        ], capture_output=True, text=True, timeout=120)
+        self.assertEqual(compiled.returncode, 0, compiled.stdout + compiled.stderr)
+        tested = subprocess.run([str(exe)], capture_output=True, text=True, timeout=30)
+        self.assertEqual(tested.returncode, 0, tested.stdout + tested.stderr)
+        self.assertIn('idle controller and capture reset passed', tested.stdout)
+
+    @unittest.skipUnless(os.name == 'nt' and os.environ.get('CXX'),
+                         'requires native Windows Clang')
+    def test_dlc_enumeration_and_readonly_mounts(self):
+        exe = self.work / 'dlc-test.exe'
+        runtime = ROOT / 'runtime'
+        compiled = subprocess.run([
+            os.environ['CXX'], '-std=c++20', '-O1', '-Wno-everything',
+            '-fms-runtime-lib=dll', '-rtlib=compiler-rt', '-DWIN32_LEAN_AND_MEAN',
+            '-DNOMINMAX', '-D_CRT_SECURE_NO_WARNINGS', f'-I{runtime}',
+            str(ROOT / 'tools/tests/windows_dlc.cpp'), str(runtime / 'hle_fs.cpp'),
+            str(runtime / 'rt_core.cpp'), '-o', str(exe), '-lkernel32',
+        ], capture_output=True, text=True, timeout=120)
+        self.assertEqual(compiled.returncode, 0, compiled.stdout + compiled.stderr)
+        dlc = self.work / 'dlc'; dlc.mkdir()
+        env = os.environ.copy(); env['TOTK_DLC'] = str(dlc)
+        tested = subprocess.run([str(exe)], env=env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(tested.returncode, 0, tested.stdout + tested.stderr)
+        self.assertIn('DLC HLE enumeration and read-only mount tests passed', tested.stdout)
+
+    @unittest.skipUnless(os.name == 'nt' and os.environ.get('CXX'),
+                         'requires native Windows Clang')
+    def test_sdk_mutex_hle(self):
+        exe = self.work / 'sdk-mutex-test.exe'
+        compiled = subprocess.run([
+            os.environ['CXX'], '-std=c++20', '-O2', '-Wno-everything',
+            '-ffunction-sections', '-fdata-sections', '-fms-runtime-lib=dll',
+            '-rtlib=compiler-rt', '-DWIN32_LEAN_AND_MEAN', '-DNOMINMAX',
+            '-D_CRT_SECURE_NO_WARNINGS', str(SDK_MUTEX_TEST), '-o', str(exe),
+            '-Wl,/OPT:REF', '-lkernel32', '-luser32',
+        ], capture_output=True, text=True, timeout=120)
+        self.assertEqual(compiled.returncode, 0, compiled.stdout + compiled.stderr)
+        tested = subprocess.run([str(exe)], capture_output=True, text=True, timeout=30)
+        self.assertEqual(tested.returncode, 0, tested.stdout + tested.stderr)
+        self.assertIn('contention and guest guards passed', tested.stdout)
 
     @unittest.skipUnless(os.name == 'nt' and os.environ.get('CXX'),
                          'requires native Windows Clang')

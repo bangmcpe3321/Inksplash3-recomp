@@ -368,6 +368,12 @@ static void counter_report(uint32_t type, uint64_t destination) {
         LOG("[counter] ReportCounter type 1 -> %llx submission %llu (%s, %u queries, %u ops)\n",
             (unsigned long long)destination, (unsigned long long)vk_pending_seq(),
             valid ? "pending GPU result" : "invalid scope; destination unchanged", used, ops + 1);
+    // Reports are currently published into imported guest memory by counter_collect on the CPU.
+    // Later commands can consume that memory in a conditional or through shader global loads.
+    // Submit and publish here, before those commands snapshot/read it. Deferring publication
+    // until an unrelated fence left paint queries at zero and prevented world-paint updates.
+    // This conservative boundary uses real query results; it never fabricates visible samples.
+    renderer_flush();
 }
 
 static void counter_collect(uint64_t completed) {
@@ -1325,11 +1331,23 @@ static void *worker(void *a) {
     return NULL;
 }
 
-static bool g_bake_sync;  // draw_(): the draw renders into a 3D / BC target (one-shot bake): its program builds now
+static bool g_bake_sync;  // draw_(): one-shot volume / cube / BC bake: its program builds now
 static bool sync_shaders(void) {
     static int v = -1;
     if (v < 0) v = getenv("LARECOMP_SYNC_SHADERS") != NULL;
     return v || g_bake_sync;
+}
+
+// Holding the presented frame does not replay a skipped command. Initialisation draws, compute jobs and paint
+// updates can be issued only once, so every requested command must wait for its program/pipeline to be ready.
+// Keep compilation on the worker pool; wait only at the first command that actually needs that work.
+static void wait_shader_ready(_Atomic int *state) {
+    uint64_t start = SDL_GetTicksNS();
+    while (atomic_load(state) == 0) {
+        if (SDL_GetTicksNS() - start > 30000000000ull)
+            FATAL("Vulkan shader compilation did not finish within 30 seconds\n");
+        SDL_Delay(1);
+    }
 }
 
 // Shader translation: one dedicated thread (the translator isn't re-entrant - translate.c's RSC2 string ring - and
@@ -5189,6 +5207,13 @@ static bool live_pages(void) {
     return on;
 }
 static uint64_t gdev_map(uint64_t addr, uint64_t size, bool write) {
+    if (write && getenv("TOTK_TRACE_PAINT_PRODUCER")) {
+        extern bool tex_watched_range(uint64_t a, uint64_t n);
+        if (tex_watched_range(addr, size))
+            LOG("[paint-global-write] frame=%llu addr=%llx bytes=%llu fs=%llx\n",
+                (unsigned long long)renderer_present_count(), (unsigned long long)addr,
+                (unsigned long long)size, (unsigned long long)g_cur_fs_hash);
+    }
     if (write && addr >= HEAP_BASE && size) {
         static uint64_t la, ls, lseq;
         if (la != addr || ls != size || lseq != submit_seq + 1) {
@@ -5985,6 +6010,7 @@ static void texture_info(int stage, ShaderInfo *si, int i, VkDescriptorImageInfo
                     if (st_->type == TEXTYPE_2D_ARRAY) view = vk_dummy_view(TEXTYPE_2D_ARRAY);  // (2D snapshot as array: rare)
                 }
             if (pk_subst_tex && tex == pk_subst_tex && st_->type == TEXTYPE_2D) view = pk_subst_view;   // (pause capture)
+
         }
     }
     if (h && st.spool && tsc < (uint32_t)st.spool->count) {
@@ -6395,6 +6421,19 @@ static void dispatch_compute(uint32_t gx, uint32_t gy, uint32_t gz) {
     snap_reason = "compute"; snapshots_invalidate(NULL);
     if (!st.program || !gx || !gy || !gz) return;
     CsProg *cp = compute_program(st.program);
+    if (cp) wait_shader_ready(&cp->p.state);
+    if (getenv("TOTK_TRACE_PAINT_PRODUCER") && renderer_present_count() <= 24500) {
+        LOG("[paintcompute] frame=%llu code=%llx groups=%u,%u,%u ready=%d gmem-write=%d\n",
+            (unsigned long long)renderer_present_count(), (unsigned long long)st.program->stages[5].code_addr,
+            gx, gy, gz, cp ? atomic_load(&cp->p.state) : -1, cp && cp->si ? cp->si->writes_gmem : 0);
+        for (int i = 0; i < 8; i++) if (st.img[5][i] && st.tpool) {
+            uint32_t tic = st.img[5][i] & 0xfffff;
+            NvnTexture *t = tic < (uint32_t)st.tpool->count ? ((NvnTexEntry *)st.tpool->entries)[tic].tex : NULL;
+            LOG("[paintimage] frame=%llu slot=%d handle=%llx addr=%llx size=%u,%u\n",
+                (unsigned long long)renderer_present_count(), i, (unsigned long long)st.img[5][i],
+                t ? (unsigned long long)t->addr : 0ull, t ? t->width : 0, t ? t->height : 0);
+        }
+    }
     if (!cp || atomic_load(&cp->p.state) != 1) { stat_skipped++; stat_skip_why[6]++; if (cp && atomic_load(&cp->p.state) == 0) g_skip_comp_frame++; return; }
     // more than 2^28 threads in one dispatch is a garbage size, not TotK: skipped instead of hanging the GPU
     uint64_t threads = (uint64_t)gx * gy * gz * cp->local[0] * cp->local[1] * cp->local[2];
@@ -6460,6 +6499,108 @@ static bool topology(uint32_t mode, VkPrimitiveTopology *t, uint8_t *cls) {
     }
 }
 
+// Temporary, opt-in diagnostic: read back paint candidates only at requested presents.
+static uint64_t shot_paint_trace_until;
+static bool shot_paint_frame(void) {
+    static bool init;
+    static uint64_t frames[16];
+    static unsigned n;
+    if (!init) {
+        init = true;
+        const char *p = getenv("TOTK_DEBUG_PAINT_READBACK");
+        while (p && *p && n < 16) {
+            char *end;
+            uint64_t f = strtoull(p, &end, 10);
+            if (end == p) break;
+            frames[n++] = f;
+            p = *end == ',' ? end + 1 : end;
+        }
+    }
+    uint64_t f = renderer_present_count();
+    // A changed integer in this optional file arms a short capture around live test input.
+    // Poll once per present, never per draw; normal runs perform no file I/O here.
+    static const char *trigger;
+    static bool trigger_init;
+    static uint64_t checked = ~0ull, sequence;
+    if (!trigger_init) { trigger_init = true; trigger = getenv("TOTK_DEBUG_PAINT_TRIGGER"); }
+    if (trigger && checked != f) {
+        checked = f;
+        FILE *input = fopen(trigger, "r");
+        unsigned long long next = 0;
+        if (input) { int parsed = fscanf(input, "%llu", &next); fclose(input); if (parsed != 1) next = 0; }
+        if (next && next != sequence) {
+            static const unsigned offsets[] = {1, 2, 6, 15, 30, 60, 90};
+            sequence = next;
+            n = sizeof offsets / sizeof *offsets;
+            for (unsigned i = 0; i < n; i++) frames[i] = f + offsets[i];
+            shot_paint_trace_until = f + 120;
+            LOG("[shotpaint] trigger=%llu frame=%llu trace-until=%llu\n", next,
+                (unsigned long long)f, (unsigned long long)shot_paint_trace_until);
+        }
+    }
+    for (unsigned i = 0; i < n; i++) if (frames[i] == f) return true;
+    return false;
+}
+
+static int shot_paint_size(const NvnTexture *t) {
+    if (!t || t->format != 0x0D || t->width != t->height) return -1;
+    return t->width == 1600 ? 0 : t->width == 3200 ? 1 : -1;
+}
+
+static void shot_paint_heap_readback(NvnTexture *t) {
+    static uint64_t last_trigger;
+    if (!getenv("TOTK_DEBUG_PAINT_HEAP") || !shot_paint_trace_until || last_trigger == shot_paint_trace_until ||
+        !t || t->width != 3200 || !gmem_buf || t->addr < HEAP_BASE) return;
+    uint64_t size = tegra_total_size(&t->layout), offset = t->addr - HEAP_BASE;
+    if (offset > gmem_size || size > gmem_size - offset) return;
+    last_trigger = shot_paint_trace_until;
+    // Read the native GPU's full imported-heap binding as well as the texture image. A CPU
+    // ReadProcessMemory snapshot alone cannot establish what a shader sees through GMem.
+    vk_end_pass();
+    VkSpan out = vk_readback(size);
+    VkCommandBuffer cb = vk_cmd();
+    vk_full_barrier(cb);
+    VkBufferCopy copy = {offset, out.off, size};
+    vkCmdCopyBuffer(cb, gmem_buf, out.buf, 1, &copy);
+    renderer_flush();
+    uint64_t gpu_nonzero = 0, cpu_nonzero = 0, different = 0;
+    const uint8_t *gpu = out.ptr, *cpu = (const uint8_t *)(uintptr_t)t->addr;
+    for (uint64_t i = 0; i < size; i++) { gpu_nonzero += gpu[i] != 0; cpu_nonzero += cpu[i] != 0; different += gpu[i] != cpu[i]; }
+    LOG("[paintheap] frame=%llu addr=%llx bytes=%llu descriptor-bytes=%llu gpu-nonzero=%llu cpu-nonzero=%llu different=%llu\n",
+        (unsigned long long)renderer_present_count(), (unsigned long long)t->addr, (unsigned long long)size,
+        (unsigned long long)gmem_size, (unsigned long long)gpu_nonzero, (unsigned long long)cpu_nonzero, (unsigned long long)different);
+    for (int i = 0; i < gdev_n; i++) {
+        const GdevRegion *r = &gdev_reg[i];
+        if (r->addr < t->addr + size && t->addr < r->addr + r->size)
+            LOG("[paintheap] device-window overlap addr=%llx bytes=%llu offset=%llu seq=%llu\n",
+                (unsigned long long)r->addr, (unsigned long long)r->size, (unsigned long long)r->off, (unsigned long long)r->seq);
+    }
+}
+
+static void shot_paint_readback(NvnTexture *t, bool write, uint32_t mask) {
+    static uint64_t frame = ~0ull;
+    static unsigned counts[2][2];
+    if (!shot_paint_frame()) return;
+    int sz = shot_paint_size(t);
+    if (sz < 0) return;
+    uint64_t f = renderer_present_count();
+    if (frame != f) { frame = f; memset(counts, 0, sizeof counts); }
+    unsigned *count = &counts[write ? 1 : 0][sz];
+    if (*count >= (write ? 8u : 1u)) return;
+    TexBackend *b = write ? (TexBackend *)t->backend : vk_tex(t, false);
+    if (!b) return;
+    unsigned serial = (*count)++;
+    char path[160];
+    snprintf(path, sizeof path, "build/shotpaint_%llu_%s_%u_%02u.png",
+             (unsigned long long)f, write ? "write" : "sample", t->width, serial);
+    LOG("[shotpaint] %s frame=%llu tex=%p addr=%llx image=%llx size=%u mask=%x fs=%016llx -> %s\n",
+        write ? "write" : "sample", (unsigned long long)f, (void *)t,
+        (unsigned long long)t->addr, (unsigned long long)(uintptr_t)b->image, t->width,
+        mask, (unsigned long long)g_cur_fs_hash, path);
+    renderer_save_texture_tex(b, path);
+    if (!write) shot_paint_heap_readback(t);
+}
+
 static void draw_(CmdRec *r, bool indexed);
 static int flame_probe_x = -1, flame_probe_y;  // (LARECOMP_FLAME_AUTO: the emitter pixel the probe reads)
 static bool flame_nodepth;  // (LARECOMP_FLAME_AUTO=...,ab second capture: the torch flame draw without depth test)
@@ -6489,19 +6630,22 @@ static void draw_(CmdRec *r, bool indexed) {
             if (!sph || ((sph[0x18 + i / 2] >> ((i & 1) * 4)) & 0xF)) vkey.attr_kind[i] = (uint8_t)attr_kind(st.attrib[i] & 0xFF);
     }
     for (int i = 0; i < st.rt.ncolor; i++) if (st.rt.color[i]) fkey.rt_kind[i] = (uint8_t)rt_kind(rt_view_format(i));
-    // One-shot bakes (3D volumes, BC volumes the game encodes on the GPU at load: run289 skipped them all while their new
-    // program compiled, and nothing redraws them) never skip: program and pipeline are built / waited for (<= 3 s).
+    // One-shot bakes (volumes, environment cubes and BC targets encoded at load) never skip: program and pipeline
+    // are built / waited for (<= 3 s). Cube lighting probes are not redrawn after an asynchronous compile completes.
     // Screen passes keep the async skip + held frame. LARECOMP_BAKE_ASYNC=1: bakes skip like the rest (old).
     static int bake_async = -1;
     if (bake_async < 0) bake_async = getenv("LARECOMP_BAKE_ASYNC") != NULL;
     g_draw_bake = false;
     for (int i = 0; i < st.rt.ncolor && !bake_async; i++) {
         NvnTexture *t = st.rt.color[i];
-        if (t && (t->target == 2 || (t->format >= 0x41 && t->format <= 0x50))) g_draw_bake = true;
+        if (t && (t->target == 2 || t->target == 8 || t->target == 9 ||
+                  (t->target == 4 && t->width == t->height && t->depth >= 6) ||
+                  (t->format >= 0x41 && t->format <= 0x50))) g_draw_bake = true;
     }
     g_bake_sync = g_draw_bake;
     Prog *pr = get_program(st.program, &vkey, &fkey);
     g_bake_sync = false;
+    if (pr) wait_shader_ready(&pr->state);
     if (g_draw_bake && pr && atomic_load(&pr->state) == 0) {   // (queued earlier, or by the precompile: wait for it)
         uint64_t t0 = SDL_GetTicksNS();
         while (atomic_load(&pr->state) == 0 && SDL_GetTicksNS() - t0 < 3000000000ull) SDL_Delay(1);
@@ -6726,6 +6870,12 @@ static void draw_(CmdRec *r, bool indexed) {
         st.rt_dirty = true;
         stat_depth_war++;
     }
+    if (shot_paint_frame()) {
+        for (int i = 0; i < pr->fi->ntex && i < 64; i++) {
+            NvnTexture *t = shader_texture_object(1, &pr->fi->tex[i]);
+            if (shot_paint_size(t) >= 0 && !is_attachment(t)) shot_paint_readback(t, false, 0);
+        }
+    }
     resolve_feedback(pr);
     uint64_t pz3 = prof ? prof_now() : 0;
     snap_reason = "draw-depthwrite";
@@ -6847,6 +6997,7 @@ static void draw_(CmdRec *r, bool indexed) {
     // "[pipeskip]" (first 300): why a skipped pipeline was not fast-linked, then how long its draws were missing. Frames with
     // <= LARECOMP_HOLD_MIN such skips are shown (user's free play 2026-10-20 07:31: 39 shown frames, "buildings disappear").
     static int ps_log;
+    wait_shader_ready(&pp->state);
     if (atomic_load(&pp->state) != 1) {
         stat_skipped++; stat_skip_why[4]++;
         if (atomic_load(&pp->state) == 0) {
@@ -7200,6 +7351,17 @@ static void draw_(CmdRec *r, bool indexed) {
         }
     }
     if (!nruns) { run_at[0] = 0; run_n[0] = inst; nruns = 1; run_gold[0] = false; }
+    if (shot_paint_trace_until && renderer_present_count() <= shot_paint_trace_until) {
+        for (unsigned i = 0; i < k.ncolor && i < 8; i++) {
+            NvnTexture *t = st.rt.color[i];
+            if (shot_paint_size(t) < 0) continue;
+            LOG("[paintdraw] frame=%llu slot=%u addr=%llx size=%u mask=%x fs=%016llx "
+                "vertices=%u instances=%u indexed=%d viewport=%g,%g,%g,%g depth=%d,%d,%u cull=%u\n",
+                (unsigned long long)renderer_present_count(), i, (unsigned long long)t->addr, t->width,
+                k.write_mask[i], (unsigned long long)g_cur_fs_hash, use_index ? icount : count, inst,
+                use_index, vp[0], vp[1], vp[2], vp[3], dt, dw, (unsigned)dop, (unsigned)cm);
+        }
+    }
     // more than 2^28 vertices in one draw is a garbage count, not TotK: skipped instead of hanging the GPU
     bool huge = (uint64_t)(use_index ? icount : count) * inst > (1ull << 28);
     if (huge) {
@@ -7308,6 +7470,10 @@ static void draw_(CmdRec *r, bool indexed) {
         }
     }
     cum_draws++;
+    if (shot_paint_frame()) {
+        for (unsigned i = 0; i < k.ncolor && i < 8; i++)
+            if (k.write_mask[i]) shot_paint_readback(st.rt.color[i], true, k.write_mask[i]);
+    }
     if (g_debug_frame) { debug_probe(pr); debug_probe_row(pr); }
     if (g_debug_frame && g_cur_fs_hash == 0x85b366a0e972a9bcull && st.rt.ncolor && st.rt.color[0] && st.rt.color[0]->backend) {
         char path[96];  // (LARECOMP_FLAME_AUTO / torch flame: its colour target after the draw)
@@ -8264,6 +8430,16 @@ static void exec_list(uint64_t handle, int depth) {
         if (skip_all < 0) skip_all = getenv("LARECOMP_SKIP_ALL_DRAWS") != NULL;
         if ((g_render_off || skip_all) && (r->op == CMD_DRAW_ARRAYS || r->op == CMD_DRAW_ELEMENTS || r->op == CMD_CLEAR_COLOR ||
                              r->op == CMD_CLEAR_DEPTH_STENCIL || r->op == CMD_CLEAR_TEXTURE || r->op == CMD_DRAW_TEXTURE)) {
+            if (shot_paint_frame() || (shot_paint_trace_until && renderer_present_count() <= shot_paint_trace_until)) {
+                for (int i = 0; i < st.rt.ncolor && i < 8; i++) {
+                    NvnTexture *t = st.rt.color[i];
+                    if (shot_paint_size(t) < 0) continue;
+                    LOG("[paintskip] frame=%llu op=%u addr=%llx size=%u conditional=%d skip-all=%d fs-code=%llx\n",
+                        (unsigned long long)renderer_present_count(), r->op, (unsigned long long)t->addr,
+                        t->width, g_render_off, skip_all,
+                        st.program ? (unsigned long long)st.program->stages[1].code_addr : 0ull);
+                }
+            }
             g_cond_skipped++;
             if (g_debug_frame) LOG("[cond] op %u skipped (render disabled)\n", r->op);
             p += cmd_gsize(r->size);
@@ -8284,6 +8460,11 @@ static void exec_list(uint64_t handle, int depth) {
             continue;
         case CMD_CALL: {
             const uint64_t *h = x;
+            if (depth >= 8 && r->x[0]) {
+                static unsigned warnings;
+                if (warnings++ < 8) LOG("[nvn] command call dropped at nesting limit: handle=%llx calls=%llu\n",
+                    (unsigned long long)handle, (unsigned long long)r->x[0]);
+            }
             for (uint64_t i = 0; i < r->x[0] && depth < 8; i++) exec_list(h[i], depth + 1);
             break;
         }

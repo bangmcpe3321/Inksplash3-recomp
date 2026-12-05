@@ -1390,6 +1390,13 @@ VkImageView vk_view(NvnTexture *t, const NvnTextureView *v, bool has_view, bool 
         return vk_image_view(b, want, fmt, lv0, nlv, ly0, have == VK_IMAGE_VIEW_TYPE_CUBE ? nly : 1, sw, aspect);
     if (want == VK_IMAGE_VIEW_TYPE_CUBE && have == VK_IMAGE_VIEW_TYPE_2D_ARRAY && b->layers >= 6 && b->width == b->height)
         return vk_image_view(b, want, fmt, lv0, nlv, ly0 + 6 <= b->layers ? ly0 : 0, 6, sw, aspect);
+    // NVN permits a cube (or a square six-layer array) to be sampled through a cube-array shader declaration.
+    // The image is cube-compatible; its default view type does not restrict the views we can create. Returning the
+    // black dummy here discarded Splatoon 3's environment lighting even though all six faces were available.
+    if (want == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY &&
+        (have == VK_IMAGE_VIEW_TYPE_CUBE || have == VK_IMAGE_VIEW_TYPE_2D_ARRAY) &&
+        (b->cflags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) && nly >= 6)
+        return vk_image_view(b, want, fmt, lv0, nlv, ly0, nly / 6 * 6, sw, aspect);
     if (want == VK_IMAGE_VIEW_TYPE_1D_ARRAY && have == VK_IMAGE_VIEW_TYPE_1D)
         return vk_image_view(b, want, fmt, lv0, nlv, 0, 1, sw, aspect);
     static int nlog;
