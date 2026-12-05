@@ -32,6 +32,9 @@ No player-controlled game was started, stopped or scripted during this work.
 - The real base/update NSP import produced main and SDK files whose decompressed
   images and JSON metadata match the existing verified v12.0.0 work tree byte for
   byte, using the packaged Python/NSO decoder.
+- The full base/update merge completed successfully: 22,865 RomFS files totaling
+  10,060,103,983 bytes, matching the existing verified merge. Params and the native
+  heap table match byte for byte; temporary encrypted archive copies were removed.
 - The portable archive passed CRC, manifest/path, required-header and private-data
   exclusion checks using `scripts/check-recomplauncher.py`.
 - The inherited Linux GUI has one update-check path and its button; both return
