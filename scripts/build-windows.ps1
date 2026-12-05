@@ -27,7 +27,7 @@ foreach ($line in $environment) {
 $clang = Join-Path $vs 'VC\Tools\Llvm\x64\bin\clang.exe'
 $clangxx = Join-Path $vs 'VC\Tools\Llvm\x64\bin\clang++.exe'
 if (-not (Test-Path -LiteralPath $clangxx)) { throw "Missing Visual Studio Clang: $clangxx" }
-foreach ($tool in @('python', 'cmake', 'ninja')) {
+foreach ($tool in @('python', 'ninja')) {
     if (-not (Get-Command $tool -ErrorAction SilentlyContinue)) { throw "Missing $tool on PATH." }
 }
 [IO.Directory]::CreateDirectory($work) | Out-Null
@@ -44,6 +44,7 @@ try {
     $opusInstall = Join-Path $deps 'opus-install'
     $opusLib = Join-Path $opusInstall 'lib\opus.lib'
     if (-not (Test-Path -LiteralPath $opusLib)) {
+        if (-not (Get-Command cmake -ErrorAction SilentlyContinue)) { throw 'Missing cmake on PATH (needed to build Opus).' }
         if (-not (Test-Path -LiteralPath (Join-Path $opusSource 'CMakeLists.txt'))) {
             throw "Missing Opus source. Clone xiph/opus tag v1.5.2 into $opusSource (see docs/windows.md)."
         }

@@ -783,6 +783,9 @@ static void scan_cleanup() {
 }
 static string g_update_msg;
 static void check_update() {
+    if (const char* managed = getenv("RECOMPLAUNCHER"); managed && !strcmp(managed, "1")) {
+        g_update_msg = "RecompLauncher keeps this up to date."; return;
+    }
     if (!*kRepo) { g_update_msg = "No release repository configured in this build."; return; }
     g_update_msg = "Checking...";
     std::thread([] {
@@ -1284,7 +1287,9 @@ static void page_tools() {
     }
     ImGui::Dummy(ImVec2(0, 8));
     ImGui::PushFont(F_h2); ImGui::TextUnformatted("Updates"); ImGui::PopFont();
-    if (ImGui::Button("Check for updates")) check_update();
+    if (const char* managed = getenv("RECOMPLAUNCHER"); managed && !strcmp(managed, "1"))
+        text_wrapped_col(COL_DIM, "RecompLauncher keeps this up to date.");
+    else if (ImGui::Button("Check for updates")) check_update();
     if (!g_update_msg.empty()) { ImGui::SameLine(); text_wrapped_col(COL_DIM, "%s", g_update_msg.c_str()); }
     ImGui::Dummy(ImVec2(0, 8));
     ImGui::PushFont(F_h2); ImGui::TextUnformatted("After Play"); ImGui::PopFont();
