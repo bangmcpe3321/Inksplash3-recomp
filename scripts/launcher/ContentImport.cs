@@ -25,6 +25,7 @@ internal static class ContentImport {
         ExternalKeyReader.ReadKeyFile(keys, Required(options, "--prod-keys"), null, Required(options, "--title-keys"), null, null);
         // These keys are read only for this import, never printed or persisted.
         Meta Load(string path, string slot) {
+            try {
             string root = Path.Combine(output, "archives", slot);
             Directory.CreateDirectory(root);
             using (var input = File.OpenRead(path)) {
@@ -72,13 +73,16 @@ internal static class ContentImport {
                 }
             }
             return metas.OrderByDescending(m => m.Version).FirstOrDefault() ?? throw new IOException("No complete Splatoon 3 content metadata found in this package.");
+            } catch (Exception e) {
+                throw new IOException($"wrong-input {(slot == "base" ? "game" : slot)} Could not import this package: {e.Message}");
+            }
         }
         if (!options.ContainsKey("--addons-only")) {
         Meta baseMeta = Load(Required(options,"--game"), "base");
-        if (baseMeta.Kind != 0x80 || baseMeta.Title != AppId) throw new IOException("Choose the Splatoon 3 base game for Game.");
+        if (baseMeta.Kind != 0x80 || baseMeta.Title != AppId) throw new IOException("wrong-input game Choose the Splatoon 3 base game for Game.");
         Meta update = Load(Required(options,"--update"), "update");
         if (update.Kind != 0x81 || update.Title != AppId+0x800 || update.Version != 2818048)
-            throw new IOException("This build needs the full Splatoon 3 v12.0.0 update (version 2818048).");
+            throw new IOException("wrong-input update This build needs the full Splatoon 3 v12.0.0 update (version 2818048).");
         using (var baseStorage = new LocalStorage(baseMeta.Program, FileAccess.Read))
         using (var updateStorage = new LocalStorage(update.Program, FileAccess.Read)) {
             var baseNca = new Nca(keys, baseStorage); var patchNca = new Nca(keys, updateStorage);
@@ -94,7 +98,7 @@ internal static class ContentImport {
         foreach ((string slot, int expected) in new[] {("dlc1",100),("dlc2",101),("dlc3",102)}) {
             if (!options.TryGetValue("--"+slot,out string? path)) continue;
             Meta dlc = Load(path, slot);
-            if (dlc.Kind != 0x82 || dlc.Title != AppId+0x1000+(ulong)expected) throw new IOException($"Wrong package for {slot}.");
+            if (dlc.Kind != 0x82 || dlc.Title != AppId+0x1000+(ulong)expected) throw new IOException($"wrong-input {slot} Wrong add-on package for this row.");
             using var storage = new LocalStorage(dlc.Program, FileAccess.Read);
             var nca = new Nca(keys,storage);
             nca.ExtractSection(NcaSectionType.Data,Path.Combine(output,"dlc",expected.ToString(),"romfs"),Integrity,null);
