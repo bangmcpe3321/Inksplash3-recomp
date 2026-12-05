@@ -72,7 +72,8 @@ internal static class ContentImport {
                     if (program != null) metas.Add(new Meta(title, version, kind, program, root));
                 }
             }
-            return metas.OrderByDescending(m => m.Version).FirstOrDefault() ?? throw new IOException("No complete Splatoon 3 content metadata found in this package.");
+            byte wanted = slot == "base" ? (byte)0x80 : slot == "update" ? (byte)0x81 : (byte)0x82;
+            return metas.Where(m => m.Kind == wanted).OrderByDescending(m => m.Version).FirstOrDefault() ?? throw new IOException("No complete Splatoon 3 content of the requested type found in this package.");
             } catch (Exception e) {
                 throw new IOException($"wrong-input {(slot == "base" ? "game" : slot)} Could not import this package: {e.Message}");
             }
