@@ -12,7 +12,7 @@ internal static class Program {
             if (!File.Exists(python)) throw new IOException("This release is incomplete: tools/python/python.exe is missing. Extract the whole portable zip again.");
             var start = new ProcessStartInfo(python) { UseShellExecute = false, CreateNoWindow = true,
                 RedirectStandardOutput = true, RedirectStandardError = true };
-            start.ArgumentList.Add("-I"); start.ArgumentList.Add("-u");
+            start.ArgumentList.Add("-I"); start.ArgumentList.Add("-B"); start.ArgumentList.Add("-u");
             start.ArgumentList.Add(Path.Combine(install, "source", "scripts", "launcher", "setup.py"));
             foreach (string arg in args) start.ArgumentList.Add(arg);
             start.Environment["INKSPLASH_INSTALL"] = install;

@@ -46,7 +46,7 @@ def main():
     if env.get('PYTHONPATH'):
         paths.append(env['PYTHONPATH'])
     env['PYTHONPATH'] = os.pathsep.join(paths)
-    subprocess.run([sys.executable, '-c',
+    subprocess.run([sys.executable, '-B', '-c',
                     'import capstone; from importlib.metadata import version; '
                     'assert version("capstone") == "5.0.9", '
                     '"install capstone==5.0.9 for this recompiler"'], env=env, check=True)
@@ -74,7 +74,7 @@ def main():
             print(f'Lifting {module}; log: {log}', flush=True)
             with log.open('w', encoding='utf-8') as f:
                 for command in commands:
-                    subprocess.run([sys.executable, *map(str, command)], env=env,
+                    subprocess.run([sys.executable, '-B', *map(str, command)], env=env,
                                    stdout=f, stderr=subprocess.STDOUT, check=True)
             report = json.loads((output / 'report.json').read_text())
             print(f"{module}: {report['functions']} functions, {report['insns']} instructions, "

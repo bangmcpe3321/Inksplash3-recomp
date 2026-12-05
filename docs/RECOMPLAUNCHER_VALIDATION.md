@@ -11,10 +11,10 @@ No player-controlled game was started, stopped or scripted during this work.
   present to preserve. The live catalog had no matching repo entry.
 - Validated `recomplauncher.json` with Python `jsonschema` against the downloaded
   current upstream schema. No invented dump sizes or CRC32 values are present.
-- Eight asset-free setup tests pass: raw/compressed NUP hashes, corrupt tables and
+- Nine asset-free setup tests pass: raw/compressed NUP hashes, corrupt tables and
   traversal, embedded update plus all DLC, exact-build refusal, current receipts
   without the original copy, retained auxiliary inputs, lock release/concurrency,
-  and portable child paths/environment.
+  portable child paths/environment, and preserving player inputs placed in scratch.
 - All 16 native Windows build/shader/input/mutex/DLC tests pass with Visual Studio
   Clang and Vulkan SDK 1.4.363.1 configured.
 - Built and published the self-contained .NET 8 Windows entry point. Its packaged
@@ -29,6 +29,11 @@ No player-controlled game was started, stopped or scripted during this work.
   `progress 1 Already built` / exit 0 without an original-copy prompt or game launch.
 - The real supplied Battle Boosting Bonuses NSP passed the LibHac/CNMT/content
   hash and extraction path, producing catalog index 100 and its marker file.
+- The real base/update NSP import produced main and SDK files whose decompressed
+  images and JSON metadata match the existing verified v12.0.0 work tree byte for
+  byte, using the packaged Python/NSO decoder.
+- The portable archive passed CRC, manifest/path, required-header and private-data
+  exclusion checks using `scripts/check-recomplauncher.py`.
 - The inherited Linux GUI has one update-check path and its button; both return
   the RecompLauncher-managed message under `RECOMPLAUNCHER=1`. The new setup and
   native game have no self-updater or first-start dependency download.
