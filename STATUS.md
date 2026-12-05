@@ -2,6 +2,66 @@
 
 Updated as milestones land. Every claim links to a log or a measurement.
 
+## Current Windows status (2026-12-06)
+
+The supported player target is **Splatoon 3 v12.0.0**, using the player's own
+matching game content. Earlier dated sections below are historical results;
+their test counts and verification limits do not describe the current build.
+
+- **Player setup:** the Windows package supports a prebuilt native executable,
+  imports the player's game and optional DLC, and decodes the matching images.
+  Player setup does not require Visual Studio or repeat the C++ lift/compile.
+  The standalone launcher provides settings/controls, **Skip Tutorial** and
+  **Prepare Shaders**. Developer source generation remains separately available
+  with bounded workers and resumable checkpoints. See
+  [Windows setup](docs/WINDOWS.md) and [launcher integration](docs/RECOMPLAUNCHER.md).
+- **Shader preparation:** the private base-game/DLC scan found 28,394 unique
+  supported stages and 25,899 asset program entries without parsing errors.
+  The latest native preparation pass checked **28,808 tasks with zero failures**
+  in 53.34 seconds with Vulkan validation enabled. This includes asset programs
+  and previously recorded graphics/compute programs and pipeline states.
+  The 30 earlier failures now translate through surface loads/stores, integer
+  image atomic ADD, multisample TLDS/TXQ, and AL2P/indexed IPA support. All 89
+  targeted shader modules pass GLSL compilation and SPIR-V validation.
+- **Coverage limits:** 220 oversized asset programs remain deferred to normal
+  on-demand compilation. Geometry/tessellation records and unseen runtime
+  attribute/attachment variants are outside the prepared coverage. A successful
+  pass does **not** mean every possible shader or pipeline has been compiled.
+  Normal Play reuses caches and replays recorded history in the background;
+  there is no separate visible preload screen before Play.
+- **Cache reuse:** source comparison found no generated-source changes in the
+  28,283 previously translatable stages within the size bound, and 30 additional
+  stages now translate. After installation, the standalone preparation command
+  recognized the completed cache in 0.94 seconds without another asset scan or
+  compilation pass. Save/settings hashes remained unchanged. Detailed coverage
+  and private log names are documented in [performance diagnostics](docs/PERFORMANCE.md).
+- **Offline checks:** 63 automated tests pass: 20 Windows runtime/build tests,
+  39 launcher tests, one achievements-channel test and three lift/resume tests.
+  The Windows shader test includes actual offscreen Vulkan readbacks for raw
+  image loads, float/signed/unsigned stores, atomic ADD and its returned old
+  value, and a multisampled texture fetch. These checks do not boot gameplay.
+- **Gameplay observed:** user screenshots show tutorial paint, Splatsville,
+  the story-mode Crater, and Side Order hub/combat rendering. These observations
+  establish progress beyond character creation, not complete game/DLC coverage.
+
+### Open visual, performance and audio issues
+
+- **Fuzzy-ooze appearance:** the user reports incorrect color/texture bands on
+  the round fuzzy-ooze core compared with a Switch gameplay reference. Material
+  and texture-coordinate/binding investigation is in progress; no fix is claimed.
+- **Gameplay stutters remain:** the latest private play log
+  `game-20261206-031605-244584.log` contains stretches near 60 FPS, but also a
+  1,862 ms frame with 36 new shader programs and 70.9 MB of texture uploads.
+  A separate 820 ms frame recorded no new programs and 169.4 MB of texture
+  uploads. First-use shader variants and texture-upload work both remain
+  investigation targets; a stable frame rate is **not** established.
+- **Audio:** auxiliary-buffer capacity/layout/reset and overflow handling have
+  offline coverage. Correct sound after the train-to-Splatsville transition
+  still requires a listening check.
+- **Other limits:** physical input behavior, long-session stability, full
+  campaign/DLC compatibility and real game achievements are not comprehensively
+  verified. Linux/macOS/Proton/Steam Deck remain deferred or untested.
+
 ## Windows runtime corrections (2026-12-05)
 
 - The missing tutorial ink regression came from deferred publication of real GPU
@@ -16,14 +76,15 @@ Updated as milestones land. Every claim links to a log or a measurement.
   without overwriting adjacent guest globals.
 - Native Windows mouse capture, aiming, firing and PC button mappings are implemented.
   Mouse state tests pass; physical aiming/firing still needs a gameplay check.
-  Splatoon 3 tutorial skipping is not implemented.
+  Tutorial skipping was not implemented at this milestone; see the current
+  Windows status above for the subsequent standalone skip action.
 - Locally supplied Battle Boosting Bonuses, Inkopolis and Side Order packages passed
   content hash and RomFS integrity verification. DLC enumeration, read-only mounts
   and asset reads pass against the imported files; DLC gameplay remains unverified.
 - The native Vulkan executable builds, and all 16 Windows tests pass. See
   [`docs/WINDOWS.md`](docs/WINDOWS.md) for controls, DLC layout and verification limits.
 
-## Milestones
+## Historical upstream milestones (v11.3.0)
 
 | # | Milestone | State |
 |---|---|---|
@@ -31,7 +92,6 @@ Updated as milestones land. Every claim links to a log or a measurement.
 | 1 | Splat3 ExeFS/RomFS extracted | **done** (v11.3.0 update; BKTR-merged RomFS 22,857 files / 9.37 GiB) |
 | 2 | NSO images + function tables | in progress |
 | 3 | `main` + `sdk` lifted, unhandled triaged | **done**: main 272,492 fns / 2,051 unhandled; sdk 32,676 fns / 4,760 |
-| 3 | `main` + `sdk` lifted, unhandled triaged | pending |
 | 4 | Headless boot reaches `nnMain` | **done** (`logs/boot-null-05/06`) |
 | 5 | Engine init (heap, NVN device, romfs, UI) | **done**: heap cb000000, NVN 55/15, romfs, audio renderer, HID, save mount, 6.7k init_array entries |
 | 6 | First frame, headless | **done**: `logs/boot-null-13`: 5,424 presents, **60.0 fps**, 1920x1080, 5,401 command lists, no crash |
