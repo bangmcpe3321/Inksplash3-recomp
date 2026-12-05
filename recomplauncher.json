@@ -1,0 +1,69 @@
+{
+  "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
+  "format": 1,
+  "name": "Inksplash3 Recompiled (experimental)",
+  "repo": "bangmcpe3321/Inksplash3-recomp",
+  "inputs": [
+    {
+      "id": "game", "role": "game",
+      "label": "Your game (.nup, or .xci/.nsp with keys)",
+      "help": "Splatoon 3 v12.0.0; a merged folder containing exefs and romfs is also accepted. First setup compiles locally and needs Visual Studio C++ tools with Clang.",
+      "formats": [
+        {"type": "file", "extensions": ["nup"]},
+        {"type": "file", "extensions": ["xci", "nsp"], "requires": ["prod", "title", "update"]},
+        {"type": "folder"}
+      ],
+      "check": {"ids": ["0100C2500FC20000", "0100C2500FC20800"]}
+    },
+    {
+      "id": "update", "role": "update", "label": "Full v12.0.0 update (.nsp)",
+      "formats": [{"type": "file", "extensions": ["nsp"], "requires": ["prod", "title"]}]
+    },
+    {"id": "dlc1", "role": "dlc", "optional": true, "label": "Battle Boosting Bonuses (.nsp, optional)",
+     "formats": [{"type": "file", "extensions": ["nsp"], "requires": ["prod", "title"]}]},
+    {"id": "dlc2", "role": "dlc", "optional": true, "label": "Inkopolis (.nsp, optional)",
+     "formats": [{"type": "file", "extensions": ["nsp"], "requires": ["prod", "title"]}]},
+    {"id": "dlc3", "role": "dlc", "optional": true, "label": "Side Order (.nsp, optional)",
+     "formats": [{"type": "file", "extensions": ["nsp"], "requires": ["prod", "title"]}]},
+    {"id": "prod", "role": "key", "label": "Your Switch's prod.keys",
+     "formats": [{"type": "file", "extensions": ["keys"]}]},
+    {"id": "title", "role": "key", "label": "Your Switch's title.keys",
+     "formats": [{"type": "file", "extensions": ["keys"]}]}
+  ],
+  "start": {"program": ["Inksplash3.exe"], "args": ["--data={data}"]},
+  "prepare": {
+    "program": ["Inksplash3.exe"],
+    "args": ["--prepare", "--data={data}", "--game={input:game}", "--update={input:update}",
+             "--prod-keys={input:prod}", "--title-keys={input:title}",
+             "--dlc1={input:dlc1}", "--dlc2={input:dlc2}", "--dlc3={input:dlc3}"],
+    "label": "Import and compile your copy (first build can take hours)",
+    "keeps_copy": true,
+    "done": ["{data}/prepared.json", "{data}/cache/build/build-vk/inksplash3.exe",
+             "{data}/cache/build/img/main.bin", "{data}/cache/build/img/main.json",
+             "{data}/cache/build/img/sdk.bin", "{data}/cache/build/img/sdk.json",
+             "{data}/game/romfs/Pack/Params.pack.zs"]
+  },
+  "config": [{"id": "graphics", "format": "ini", "file": [{"path": "{data}/recomp_settings.ini"}],
+              "new": {"TOTK_DYNRES": "0"}}],
+  "settings": [
+    {"id": "resolution", "label": "Render resolution", "in": "graphics", "group": "Video",
+     "choices": [{"label": "Native", "set": {"TOTK_RES_SCALE": "1"}},
+                 {"label": "150%", "set": {"TOTK_RES_SCALE": "1.5"}},
+                 {"label": "200%", "set": {"TOTK_RES_SCALE": "2"}}],
+     "defaults": {"TOTK_RES_SCALE": "1"}},
+    {"id": "dynamic_resolution", "label": "Dynamic resolution", "in": "graphics", "group": "Video",
+     "help": "Controls the runtime's extra resolution scaling; the game's own timing can also affect resolution.",
+     "choices": [{"label": "Off", "set": {"TOTK_DYNRES": "0"}},
+                 {"label": "On", "set": {"TOTK_DYNRES": "1"}}], "defaults": {"TOTK_DYNRES": "0"}}
+  ],
+  "saves": ["{data}/userdata/save", "{data}/recomp_settings.ini"],
+  "folders": {
+    "game": [{"path": "{data}/game"}],
+    "logs": [{"path": "{data}/logs"}],
+    "cache": [{"path": "{data}/cache"}],
+    "saves": [{"path": "{data}/userdata/save"}]
+  },
+  "actions": [{"id": "logs", "label": "Open Logs", "open": "logs"},
+              {"id": "saves", "label": "Open Saves", "open": "saves"}],
+  "system": {"windows": {"version": "10", "graphics": {"vulkan": "1.3"}}}
+}
