@@ -1,9 +1,16 @@
 # Inksplash3-recomp
 
+<a href="https://recomplauncher.com"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="48"></picture></a>
+
 Native x64 Windows static recompilation of **Splatoon 3 v12.0.0** (base title
 `0100C2500FC20000`, update title `0100C2500FC20800`), built on the MIT-licensed
 [totk-recomp](https://github.com/Muhammad1259-sigma/totk-recomp) runtime and NVN-on-Vulkan renderer.
 The Windows port is experimental; see [`STATUS.md`](STATUS.md) for its tested scope.
+
+To play, provide your own **Splatoon 3 v12.0.0** dump. The portable Windows entry
+point accepts `.nup` first, or a merged `exefs`/`romfs` folder; encrypted NSP/XCI
+imports also need your update and keys. First setup compiles locally using
+preinstalled Visual Studio C++ tools. See [RecompLauncher setup and packaging](docs/RECOMPLAUNCHER.md).
 
 This work builds on [azlekayn's Inksplash3-recomp](https://github.com/azlekayn/Inksplash3-recomp)
 and the game-agnostic runtime fixes developed while getting Splatoon 2 to boot, render its title
