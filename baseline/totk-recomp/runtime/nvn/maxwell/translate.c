@@ -850,6 +850,8 @@ static bool glsl_texs(Ctx *c, uint64_t w, bool fetch, int *slot_out, char *call,
             break; }
         case 5: slot = tex_slot(c, index, TEXTYPE_2D, false, false);
             sprintf(call, "texelFetch(t%d, ivec2(%s), int(%s))", slot, RSC2(c, slot, "uint2(%s, %s)", A, A1), Bv); break;
+        case 6: slot = tex_slot(c, index, TEXTYPE_2D_MS, false, false);
+            sprintf(call, "texelFetch(t%d, ivec2(%s, %s), int(%s))", slot, A, A1, Bv); break;
         case 7: slot = tex_slot(c, index, TEXTYPE_3D, false, false);
             sprintf(call, "texelFetch(t%d, ivec3(%s, %s, %s), 0)", slot, A, A1, Bv); break;
         case 8: slot = tex_slot(c, index, TEXTYPE_2D_ARRAY, false, true);
@@ -1105,7 +1107,7 @@ static void emit_tld4(Ctx *c, uint64_t w) {
     int target = (int)bits(w, 29, 2), toff = (int)bits(w, 54, 2), comp = (int)bits(w, 56, 2);
     bool array = bits(w, 28, 1), dc = bits(w, 50, 1);
     if (bits(w, 51, 3) != 7) { fail(c, "tld4 with a sparse predicate"); return; }
-    if (toff >= 2) { fail(c, "tld4 ptp offsets"); return; }
+    if (toff == 3 || (toff == 2 && target != 1)) { fail(c, "tld4 unsupported offset target"); return; }
     int type = tex_type_of(target, array), ncoord = target == 0 ? 1 : target == 1 ? 2 : 3;
     int slot = tex_slot(c, index, type, dc, array);
     char cs[3][40], lay[96], offv[96], drv[48], cmp[4], gcall[4096];
@@ -1113,6 +1115,28 @@ static void emit_tld4(Ctx *c, uint64_t w) {
     int ar = a, p = b;
     if (array) { sprintf(lay, "min(uint(r%d) & 0xffffu, uint(tsize%d(0).z) - 1u)", a, slot); c->reg_used[a] = 1; ar = a + 1; layp = lay; }
     for (int i = 0; i < ncoord; i++) { sprintf(cs[i], "as_type<float>(r%d)", ar + i); c->reg_used[ar + i] = 1; co[i] = cs[i]; }
+    if (toff == 2) {
+        // PTP packs four independent signed six-bit XY offsets into two
+        // registers, in byte lanes. Each output uses the w texel of a gather
+        // at its own offset. Coordinate shifts avoid GLSL's constant-offset
+        // restriction while retaining the texture's filtering/wrap behavior.
+        int packed[2] = {p, p == RZ ? RZ : p + 1};
+        c->reg_used[packed[0]] = c->reg_used[packed[1]] = 1;
+        p = p == RZ ? RZ : p + 2;
+        if (p > RZ) p = RZ;
+        if (dc) { sprintf(drv, "as_type<float>(%s)", R(p)); drp = drv; }
+        sprintf(cmp, "%d", comp);
+        char calls[4][4096], expression[17000];
+        for (int i = 0; i < 4; ++i) {
+            int regno = packed[i / 2], byte = (i & 1) * 16;
+            char name[16]; const char *value = reg(c, regno, name);
+            snprintf(offv, sizeof offv, "int2(int(%s << %d) >> 26, int(%s << %d) >> 26)", value, 26-byte, value, 18-byte);
+            glsl_sample(c, calls[i], slot, co, layp, drp, 3, cmp, offv);
+        }
+        snprintf(expression, sizeof expression, "vec4((%s).w, (%s).w, (%s).w, (%s).w)", calls[0], calls[1], calls[2], calls[3]);
+        write_tex_result(c, slot, expression, mask, d, RZ, false, false);
+        return;
+    }
     if (toff == 1) { c->reg_used[p] = 1; sprintf(offv, "int2(int(r%d << 26) >> 26, int(r%d << 18) >> 26)", p, p); offp = offv; p++; }
     if (dc) { c->reg_used[p] = 1; sprintf(drv, "as_type<float>(r%d)", p); drp = drv; p++; }
     sprintf(cmp, "%d", comp);
@@ -1166,6 +1190,105 @@ static void emit_tmml(Ctx *c, uint64_t w) {
         r++;
     }
     sp(&c->body, "    }\n");
+}
+
+// A bindless surface handle loaded from a fixed cbuf word can be resolved on
+// the CPU when descriptors are written. Arbitrary runtime-selected handles
+// require descriptor indexing and are deliberately rejected, never guessed.
+static bool surface_handle(Ctx *c, int r, uint32_t end, uint32_t *cb, uint32_t *off, int depth) {
+    if (depth > 16 || r == RZ) return false;
+    for (int64_t at = (int64_t)end - 8; at >= 8; at -= 8) {
+        if ((at / 8) % 4 == 0) continue;
+        uint64_t w; memcpy(&w, c->code + at, 8);
+        uint64_t op = w & 0xfff8000000000000ull;
+        // Stores, control flow and barriers do not write their low GPR field.
+        if (op == 0xeb20000000000000ull || op == 0xf0a8000000000000ull ||
+            (w >> 56) == 0xe2 || (w >> 56) == 0xe3 || op == 0xf0f0000000000000ull) continue;
+        int d = (int)bits(w, 0, 8), count = 1;
+        if (op == 0xeb10000000000000ull) { int s = (int)bits(w,20,3); count = s >= 6 ? 4 : s == 5 ? 2 : 1; }
+        if (r < d || r >= d + count) continue;
+        if (bits(w,16,4) != PT) return false; // conditional definitions are ambiguous
+        if (op == 0x4c98000000000000ull) {
+            *cb = (uint32_t)bits(w,34,5); *off = (uint32_t)bits(w,20,14)*4;
+            // A back edge that skips this definition must not change the
+            // handle register before executing this surface operation again.
+            for (uint32_t b = 8; b < c->ninsts*8; b += 8) {
+                if ((b/8)%4 == 0) continue;
+                uint64_t bw; memcpy(&bw,c->code+b,8);
+                uint64_t flow=bw & 0xfff0000000000000ull;
+                if(flow==0xe250000000000000ull || flow==0xe260000000000000ull) return false; // indirect branch / call
+                if (flow!=0xe240000000000000ull && flow!=0xe290000000000000ull && flow!=0xe2a0000000000000ull && flow!=0xe2b0000000000000ull) continue;
+                uint32_t target=norm_target((int64_t)b+8+sbits(bw,20,24));
+                if ((b < (uint32_t)at || b >= end) && target > (uint32_t)at && target <= end) return false;
+            }
+            if(*cb==2) return !(*off&7) && *off>=0x20 && *off<0x160;
+            return *cb>=3 && *cb<18;
+        }
+        if (op == 0x5c98000000000000ull)
+            return surface_handle(c,(int)bits(w,20,8),(uint32_t)at,cb,off,depth+1);
+        return false;
+    }
+    return false;
+}
+
+static void emit_surface(Ctx *c, uint64_t w, bool store) {
+    if (!c->glsl) { fail(c,"surface operations need GLSL"); return; }
+    int dim=(int)bits(w,33,3), size=(int)bits(w,20,3);
+    int type=dim==0?TEXTYPE_1D:dim==3?TEXTYPE_2D:dim==4?TEXTYPE_2D_ARRAY:dim==5?TEXTYPE_3D:-1;
+    if (type < 0 || (store && bits(w,20,4)!=15)) { fail(c,"surface dimension/mask %d/%u",dim,(unsigned)bits(w,20,4)); return; }
+    uint32_t cb,off;
+    if (!surface_handle(c,(int)bits(w,39,8),c->cur_pc,&cb,&off,0)) { fail(c,"surface handle is not a fixed cbuf load at %#x",c->cur_pc); return; }
+    int slot=-1;
+    for (int i=0;i<c->info->ntex;i++) {
+        ShaderTexture *t=&c->info->tex[i];
+        if(t->is_image && t->image_write==store && t->bindless_cbuf==cb && t->bindless_offset==off && t->type==type && (store || t->image_size==size)) {slot=i;break;}
+    }
+    if(slot<0) {
+        slot=c->info->ntex++;
+        if(slot>=31) {fail(c,"too many surface bindings");return;}
+        ShaderTexture *t=&c->info->tex[slot];
+        t->is_image=true; t->bindless=true; t->bindless_cbuf=cb;t->bindless_offset=off;
+        t->type=(uint8_t)type;t->image_size=(uint8_t)size;t->image_write=store;
+        t->image_kind=store && c->key ? c->key->attr_kind[slot] : 2;
+    }
+    int a=(int)bits(w,8,8),d=(int)bits(w,0,8),n=dim==0?1:dim==3?2:3;
+    sp(&c->body,"    { ivec3 su_coord = ivec3(int(%s),",R(a));
+    sp(&c->body,"int(%s),",n>1?R(a==RZ?RZ:a+1):"0u"); sp(&c->body,"int(%s));\n",n>2?R(a==RZ?RZ:a+2):"0u");
+    if(!store && bits(w,23,1)) sp(&c->body,"    su_coord.x >>= %d;\n",size<2?0:size<4?1:size==4?2:size==5?3:4);
+    const char *coord=n==1?"su_coord.x":n==2?"su_coord.xy":"su_coord";
+    if(store) {
+        int kind=c->info->tex[slot].image_kind;
+        const char *vec=kind==1?"ivec4":kind==2?"uvec4":"vec4";
+        sp(&c->body,"    imageStore(t%d, %s, %s(",slot,coord,vec);
+        for(int j=0;j<4;j++) {
+            sp(&c->body,"%s",j?", ":"");
+            int r=d+j<RZ?d+j:RZ;
+            if(kind==0) sp(&c->body,"%s",F(R(r)));
+            else if(kind==1) sp(&c->body,"int(%s)",R(r));
+            else sp(&c->body,"%s",R(r));
+        }
+        sp(&c->body,"));\n");
+    } else {
+        sp(&c->body,"    uvec4 su_value = uvec4(imageLoad(t%d, %s));\n",slot,coord);
+        int count=size>=6?4:size==5?2:1;
+        for(int j=0;j<count && d+j<RZ;j++){char e[40];sprintf(e,"su_value[%d]",j);set_reg(c,d+j,e);}
+    }
+    sp(&c->body,"    }\n");
+}
+
+static void emit_surface_atomic(Ctx *c,uint64_t w) {
+    int size=(int)bits(w,36,3),dim=(int)bits(w,33,3),op=(int)bits(w,29,4);
+    if(!c->glsl || size>1 || op!=0 || dim!=0) {fail(c,"surface atomic size/op/dimension %d/%d/%d",size,op,dim);return;}
+    uint32_t cb,off;
+    if(!surface_handle(c,(int)bits(w,39,8),c->cur_pc,&cb,&off,0)) {fail(c,"surface atomic handle is not a fixed cbuf load");return;}
+    int slot=c->info->ntex++;
+    if(slot>=31) {fail(c,"too many surface bindings");return;}
+    ShaderTexture *t=&c->info->tex[slot];t->is_image=t->bindless=t->image_write=t->image_atomic=true;
+    t->type=TEXTYPE_1D;t->bindless_cbuf=cb;t->bindless_offset=off;t->image_size=size?8:4;t->image_kind=size?1:2;
+    sp(&c->body,"    { int su_x = int(%s);\n",R((int)bits(w,8,8)));
+    if(bits(w,28,1))sp(&c->body,"    su_x >>= 2;\n");
+    char e[256];sprintf(e,"uint(imageAtomicAdd(t%d, su_x, %s(%s)))",slot,size?"int":"uint",R((int)bits(w,20,8)));
+    set_reg(c,(int)bits(w,0,8),e);sp(&c->body,"    }\n");
 }
 
 // ------------------------------------------------------------------ instruction translation
@@ -1237,16 +1360,36 @@ static void emit_insn(Ctx *c, uint64_t w, uint32_t pc) {
         bool idx = bits(w, 38, 1);
         uint32_t addr = (uint32_t)bits(w, 28, 10);
         int mode = (int)bits(w, 54, 2);  // 0 pass, 1 multiply, 2 constant, 3 sc
-        if (idx) { fail(c, "ipa idx"); }
-        if (addr >= 0x80 && addr < 0x280) {
+        if (!idx && addr >= 0x80 && addr < 0x280) {
             int at = (addr - 0x80) >> 4;
             if (mode == 2) c->flat_mask |= 1u << at;
         }
         c->ipa_mode = mode;
         c->ipa_mult = (int)bits(w, 20, 8);
-        attr_load(c, d, addr, NULL);
+        if (idx && c->glsl && c->stage == STAGE_FRAGMENT) {
+            // AL2P addresses are byte offsets, not varying locations. Latch the
+            // index and multiplier before writing a potentially aliased GPR.
+            sp(&c->body, "    { uint ipa_addr = %s; uint ipa_mul = %s;\n    switch (ipa_addr & ~3u) {\n", R(a), R(c->ipa_mult));
+            c->ipa_mult = RZ;
+            c->ipa_mode = -1;
+            for (unsigned at = 0x80; at < 0x280; at += 4) {
+                sp(&c->body, "    case %uu: {\n", at);
+                attr_load(c, d, at, NULL);
+                // Physical IPA inputs are perspective values divided by w.
+                if (d != RZ) sp(&c->body, "    r%d = as_type<uint>(as_type<float>(r%d) * in.pos.w);\n", d, d);
+                if (mode == 1 && d != RZ) sp(&c->body, "    r%d = as_type<uint>(as_type<float>(r%d) * as_type<float>(ipa_mul));\n", d, d);
+                sp(&c->body, "    } break;\n");
+            }
+            sp(&c->body, "    default: "); set_reg(c, d, "0u"); sp(&c->body, "    break; } }\n");
+        } else if (idx) fail(c, "indexed IPA needs GLSL fragment stage");
+        else attr_load(c, d, addr, NULL);
         c->ipa_mode = -1;
         if (bits(w, 51, 1) && d != RZ) sp(&c->body, "    r%d = as_type<uint>(saturate(as_type<float>(r%d)));\n", d, d);
+    } else if (OPM(0xefa0000000000000ull, 0xfff8000000000000ull)) {  // AL2P: logical attribute byte address
+        // The physical address is represented directly, as in the Maxwell
+        // reference emitter; predicate-destination bits do not change it.
+        sprintf(t, "(%s + %uu)", R(a), (unsigned)bits(w, 20, 11));
+        set_reg(c, d, t);
     } else if (OPM(0xefd8000000000000ull, 0xfff8000000000000ull)) {  // LD attribute
         int n = 1 + (int)bits(w, 47, 2);
         uint32_t addr = (uint32_t)bits(w, 20, 10);
@@ -1292,6 +1435,12 @@ static void emit_insn(Ctx *c, uint64_t w, uint32_t pc) {
             set_reg(c, d + i, cb);
         }
         if (latch) sp(&c->body, "    }\n");
+    } else if (OPM(0xea70000000000000ull, 0xfff8000000000000ull)) {  // SUATOM.B (integer ADD)
+        emit_surface_atomic(c,w);
+    } else if (OPM(0xeb10000000000000ull, 0xfff8000000000000ull)) {  // SULD.D.B
+        emit_surface(c,w,false);
+    } else if (OPM(0xeb20000000000000ull, 0xfff8000000000000ull)) {  // SUST.B
+        emit_surface(c,w,true);
     } else if (OPM(0xd000000000000000ull, 0xf600000000000000ull)) {  // TEXS
         emit_texs(c, w, false);
     } else if (OPM(0xd200000000000000ull, 0xf600000000000000ull)) {  // TLDS
@@ -2446,6 +2595,7 @@ static const char *prelude_text(void) {
 }
 
 static const char *glsl_sampler_type(const ShaderTexture *t) {
+    if (t->type == TEXTYPE_2D_MS) return "sampler2DMS";
     static const char *const names[][2] = {
         {"sampler1D", "sampler1DShadow"}, {"sampler2D", "sampler2DShadow"}, {"sampler3D", "sampler3D"},
         {"samplerCube", "samplerCubeShadow"}, {"sampler2DArray", "sampler2DArrayShadow"},
@@ -2465,6 +2615,15 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
     // no function call (RADV skips its whole-shader copy_prop_vars then; see FMNMX)
     for (int i = 0; i < info->ntex; i++) {
         int ty = info->tex[i].type;
+        if(ty==TEXTYPE_2D_MS) {
+            // TXQ may precede the instruction that resolves a weak texture's
+            // final type. Multisampled images have exactly one mip level.
+            char query[48];snprintf(query,sizeof query,"textureQueryLevels(t%d)",i);
+            Str r={0};const char *p=body.buf?body.buf:"",*q;
+            while((q=strstr(p,query))){sp(&r,"%.*s1",(int)(q-p),p);p=q+strlen(query);}
+            sp(&r,"%s",p);free(body.buf);body=r;
+            continue;
+        }
         if (ty != TEXTYPE_3D && ty != TEXTYPE_2D_ARRAY && ty != TEXTYPE_CUBE_ARRAY) continue;
         char from[24], to[32];
         snprintf(from, sizeof from, "tsize%d(", i);
@@ -2516,9 +2675,19 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
     }
     for (int i = 0; i < info->ntex; i++) {
         ShaderTexture *t = &info->tex[i];
+        if (t->is_image) {
+            static const char *formats[]={"r8ui","r8i","r16ui","r16i","r32ui","rg32ui","rgba32ui","rgba32ui","r32i"};
+            const char *dim=t->type==TEXTYPE_1D?"1D":t->type==TEXTYPE_2D_ARRAY?"2DArray":t->type==TEXTYPE_3D?"3D":"2D";
+            const char *prefix=t->image_write ? t->image_kind==1?"i":t->image_kind==2?"u":"" : t->image_size==1||t->image_size==3?"i":"u";
+            if(t->image_atomic) sp(&s,"layout(%s, set = %d, binding = %d) uniform coherent %simage%s t%d;\n",formats[t->image_size],set,32+i,prefix,dim,i);
+            else if(t->image_write) sp(&s,"layout(set = %d, binding = %d) uniform writeonly %simage%s t%d;\n",set,32+i,prefix,dim,i);
+            else sp(&s,"layout(%s, set = %d, binding = %d) uniform readonly %simage%s t%d;\n",formats[t->image_size],set,32+i,prefix,dim,i);
+            continue;
+        }
         sp(&s, "layout(set = %d, binding = %d) uniform %s t%d;\n", set, 32 + i, glsl_sampler_type(t), i);
         // size of level l as (width, height, depth or layers)
         switch (t->type) {
+        case TEXTYPE_2D_MS: sp(&s, "ivec3 tsize%d(int l) { return ivec3(textureSize(t%d), 1); }\n", i, i); break;
         case TEXTYPE_1D: sp(&s, "ivec3 tsize%d(int l) { return ivec3(textureSize(t%d, l), 1, 1); }\n", i, i); break;
         case TEXTYPE_1D_ARRAY: sp(&s, "ivec3 tsize%d(int l) { ivec2 s = textureSize(t%d, l); return ivec3(s.x, 1, s.y); }\n", i, i); break;
         case TEXTYPE_3D: case TEXTYPE_2D_ARRAY: case TEXTYPE_CUBE_ARRAY:
@@ -2878,6 +3047,8 @@ ShaderInfo *maxwell_translate(const uint8_t *blob, size_t max_size, int stage, c
         if (w == 0 && i > 4) break;
         end = i + 1;
     }
+    c->code = code;
+    c->ninsts = end;
     // collect branch targets (labels)
     // label[i]: 1 = target of BRA / SSY / PBK / PCNT (or the entry), 2 = only a possible BRX target. In min-pc mode only
     // kind 1 gets the explicit jump in front of its case (reconvergence point); kind 2 is entered by fall-through as well.

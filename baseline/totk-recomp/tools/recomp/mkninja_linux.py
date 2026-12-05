@@ -60,6 +60,10 @@ def esc(p):                       # ninja path escaping
     return p.replace('$', '$$').replace(' ', '$ ').replace(':', '$:')
 
 rt_cpp = sorted(glob.glob(os.path.join(RT, '*.cpp'))) + [os.path.join(RT, 'linux', 'plat_posix.cpp')]
+ACH = os.path.join(root,'third_party','rl-achievements','sdk')
+ach_c = ([os.path.join(ACH,'src','rl_achievements.c'),os.path.join(ACH,'third_party','cjson','cJSON.c')] +
+         sorted(glob.glob(os.path.join(ACH,'third_party','rcheevos','src','runtime','*.c'))) +
+         sorted(glob.glob(os.path.join(ACH,'third_party','rcheevos','src','util','*.c')))) if os.path.isdir(ACH) else []
 nvn_c = sorted(glob.glob(os.path.join(RT, 'nvn', '*.c')))
 vk_c, mw_c = [], []
 if not null:
@@ -75,6 +79,8 @@ if sysinc: inc += f' -I{os.path.abspath(sysinc)}'   # before the distro, so a lo
 cxxflags = f'-std=c++20 -O2 -march=x86-64-v3 -mtune=znver2 -fno-exceptions -fno-pic -Wno-everything -pthread -I{SDL}/include {inc}'
 cflags = f'-std=gnu17 -O2 -march=x86-64-v3 -mtune=znver2 -fno-pic -Wno-everything -pthread -I{SDL}/include -I{RT}/linux -I{RT}/nvn'
 if sysinc: cflags += f' -I{os.path.abspath(sysinc)}'
+achflags = cflags + ' -DRC_DISABLE_LUA ' + ' '.join('-I'+os.path.join(ACH,p) for p in
+    ('include','third_party/rcheevos/include','third_party/rcheevos/src','third_party/cjson'))
 # Vulkan headers newer than the distro's (VK_KHR_unified_image_layouts, feedback-loop info: 2026-10-19 runtime): a copy of the
 # Vulkan SDK's include/ at deps/vulkan-headers (1.4.357 on 2026-10-20); everything new is checked with has_ext at run time.
 VKH = os.path.join(deps, 'vulkan-headers', 'include')   # tools/linux/build_deps.sh fetches Vulkan-Headers 1.4.357 there
@@ -92,6 +98,7 @@ cflags += pgo_cc
 
 with open(os.path.join(out, 'build.ninja'), 'w') as f:
     f.write(f'cxx = {CXX}\ncc_ = {CC}\ncxxflags = {cxxflags}\ncflags = {cflags}\ncvkflags = {cvkflags}\n')
+    f.write(f'achflags = {achflags}\nrule ach\n  command = $cc_ $achflags -MD -MF $out.d -c $in -o $out\n  depfile = $out.d\n  deps = gcc\n  description = ACH $out\n')
     f.write(f'pool gen\n  depth = {gen_pool}\n')              # generated TUs: ~1.3 GB of RAM each (up to ~2 GB at -O2)
     f.write('rule cxx\n  command = $cxx $cxxflags -MD -MF $out.d -c $in -o $out\n  depfile = $out.d\n  deps = gcc\n  description = CXX $out\n')
     # clang 22 crashed in RegisterCoalescer on some generated functions with SLP + AVX2 (Windows build, e.g. f_1f3e5c): retry such a TU
@@ -120,6 +127,9 @@ with open(os.path.join(out, 'build.ninja'), 'w') as f:
     for src in rt_cpp:
         o = os.path.join(out, 'rt', os.path.splitext(os.path.basename(src))[0] + '.o')
         f.write(f'build {esc(o)}: cxx {esc(src)}\n'); objs.append(o)
+    for src in ach_c:
+        o=os.path.join(out,'achievements',os.path.relpath(src,ACH)+'.o');os.makedirs(os.path.dirname(o),exist_ok=True)
+        f.write(f'build {esc(o)}: ach {esc(src)}\n');objs.append(o)
     for src in nvn_c:
         o = os.path.join(out, 'nvn', os.path.splitext(os.path.basename(src))[0] + '.o')
         f.write(f'build {esc(o)}: c {esc(src)}\n'); objs.append(o)

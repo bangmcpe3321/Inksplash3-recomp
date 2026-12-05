@@ -50,6 +50,9 @@ typedef struct {
     uint8_t type;            // TEXTYPE_*
     bool shadow, is_array, is_image, bindless;
     uint32_t bindless_cbuf, bindless_offset;
+    uint8_t image_size, image_kind; // SULD.D raw size; SUST component type: 0 float, 1 sint, 2 uint
+    bool image_write;
+    bool image_atomic;
 } ShaderTexture;
 
 typedef struct {

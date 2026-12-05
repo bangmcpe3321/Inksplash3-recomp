@@ -7,8 +7,11 @@ The Windows port is experimental; see [`STATUS.md`](STATUS.md) for its tested sc
 
 To play, provide your own **Splatoon 3 v12.0.0** dump. The portable Windows entry
 point accepts `.nup` first, or a merged `exefs`/`romfs` folder; encrypted NSP/XCI
-imports also need your update and keys. First setup compiles locally using
-preinstalled Visual Studio C++ tools. See [RecompLauncher setup and packaging](docs/RECOMPLAUNCHER.md).
+imports also need your update and keys. Player releases include the native
+program already built; setup imports your copy and decodes its required images.
+No C++ compiler or Visual Studio installation is needed for player setup.
+The standalone entry point includes a copy picker and settings window.
+See [RecompLauncher setup and packaging](docs/RECOMPLAUNCHER.md).
 
 This work builds on [azlekayn's Inksplash3-recomp](https://github.com/azlekayn/Inksplash3-recomp)
 and the game-agnostic runtime fixes developed while getting Splatoon 2 to boot, render its title

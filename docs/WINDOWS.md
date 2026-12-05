@@ -2,10 +2,26 @@
 
 This is an experimental native x64 Windows path. It reuses the existing Windows runtime and
 renderer shims, with Clang targeting the MSVC ABI. The Linux build/container is unchanged. Use a
-legally dumped **matching** Splatoon 3 ExeFS and merged RomFS; this repository does not extract,
-distribute, or include game data or keys.
+dumped **matching** Splatoon 3 ExeFS and merged RomFS. Original dumps, images,
+assets, keys and saves are not included in player packages. The portable player
+package includes the prebuilt native executable and imports the player's copy;
+the compiler prerequisites below apply to developers building from source.
 
 ## Windows controls and tutorial
+
+The portable release includes a standalone setup/settings window and SDL3 gamepad
+input. Edit `recompdata/controls.ini` or use RecompLauncher to remap PC keys and
+gamepad buttons; invalid names retain the defaults. Physical input and gyro still
+need gameplay checks on this backend. Background controller input defaults off.
+Big Picture defaults to fullscreen unless an explicit window setting overrides it.
+Player-specific Xbox/PlayStation labels apply to the runtime's own menu; the
+game's tutorial artwork retains its original Switch buttons. F10 or L3+R3 opens
+the runtime menu, including a Quit Game row that requires confirmation.
+
+The public entry point always uses a portable data directory. For a direct native
+development executable, `portable.txt` beside it selects `recompdata`; an explicit
+`RECOMPLAUNCHER_DATA` or `INKSPLASH_DATA` takes priority. This opt-in does not move
+existing saves automatically. See [the portable package guide](RECOMPLAUNCHER.md).
 
 PC controls are enabled by default (`TOTK_PC_INPUT=0` selects the older mapping).
 Click inside the game to capture the mouse; Escape releases it. Alt-tab, moving or
@@ -15,10 +31,25 @@ the camera, and Enter/E confirms. J/L and I/K also move the camera. Gamepad inpu
 remains available when the mouse is idle. `TOTK_MOUSE_SENS` adjusts mouse sensitivity
 (default 2). Native mouse behavior still needs live gameplay verification.
 
-Splatoon 3 tutorial skipping is not implemented. The inherited `TOTK_SKIP_OPENING`
-option targets TotK assets and does not skip this game's tutorial.
+The standalone window has a **Skip Tutorial** button. Create your character once,
+quit the game, then use the button. It backs up `userdata/save/save.dat` under
+`recompdata/backups/tutorial-skip-*` and changes only the first-boot completion
+boolean in the existing save. It preserves the save's encryption format and all
+other decoded bytes. Completed saves are left unchanged. No save is uploaded.
+The command-line equivalent is `Inksplash3.exe --skip-tutorial` (add `--data=PATH`
+when using a custom data folder). This action does not start the game. Restore
+the backed-up `save.dat` while the game is closed to undo it.
+
+Skip supports the exact v12.0.0 image used by this release and requires an existing
+save. It bypasses the opening tutorial/first-boot sequence, not later story or DLC
+tutorials. The inherited `TOTK_SKIP_OPENING` option is unrelated.
 
 ## Rendering corrections
+
+Use **Prepare Shaders** in the standalone launcher while gameplay is closed to
+build asset shaders and recorded pipeline combinations ahead of use. Preparation
+does not boot gameplay or edit saves. See [performance diagnostics](PERFORMANCE.md)
+for cache reuse, cancellation, verification and coverage limits.
 
 The samples-passed query path publishes real results before subsequent commands
 consume their guest-memory reports. Deferring publication caused the world paint

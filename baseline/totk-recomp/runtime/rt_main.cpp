@@ -3,6 +3,8 @@
 // then runs DT_INIT -> nninitStartup -> init_array -> nnMain on a guest thread.
 #include "rt.h"
 #include "hle.h"
+#include "achievements.h"
+#include "portable_data.h"
 #include <windows.h>
 #include <cstdio>
 #include <cstdlib>
@@ -729,6 +731,9 @@ static DWORD WINAPI boot_thread(LPVOID) {
 }
 
 extern "C" int ui_run(void);
+#ifdef _WIN32
+extern "C" int inksplash_prepare_shaders(void);
+#endif
 static void print_stats() {
     fflush(stdout);
     std::vector<std::pair<u64, int>> top;
@@ -739,11 +744,22 @@ static void print_stats() {
 }
 
 int main(int argc, char** argv) {
+    std::string portable=portable_data_root(rt_exe_dir());
+    if(!portable.empty()) {
+        std::error_code error;auto path=std::filesystem::u8path(portable)/"cache/runtime";
+        std::filesystem::create_directories(path,error);
+        if(error){fprintf(stderr,"Cannot create portable cache folder: %s\n",error.message().c_str());return 2;}
+        std::filesystem::current_path(path,error);
+        if(error){fprintf(stderr,"Cannot use portable cache folder: %s\n",error.message().c_str());return 2;}
+    }
     setvbuf(stdout, nullptr, _IOFBF, 1 << 16);
-    // Idle priority class by default: test runs shared the PC with the user's video playback and made its audio crackle
-    // (user 2026-10-14). TOTK_PRIORITY=normal opts out (e.g. for clean perf measurements).
+    // Player builds run at normal priority. Background diagnostic runs can opt into idle;
+    // inheriting the old test-run default starves rendering when other apps are active.
 #ifdef _WIN32
-    { const char* pr = getenv("TOTK_PRIORITY"); if (!pr || strcmp(pr, "normal") != 0) SetPriorityClass(GetCurrentProcess(), IDLE_PRIORITY_CLASS); }
+    { const char* pr = getenv("TOTK_PRIORITY");
+      bool idle = pr && !strcmp(pr, "idle");
+      SetPriorityClass(GetCurrentProcess(), idle ? IDLE_PRIORITY_CLASS : NORMAL_PRIORITY_CLASS);
+      printf("[runtime] process priority: %s\n", idle ? "idle" : "normal"); }
 #else
     // Linux: normal priority by default (this is the game on the Deck); TOTK_PRIORITY=idle = nice 19 for background test runs
     { const char* pr = getenv("TOTK_PRIORITY"); if (pr && strcmp(pr, "idle") == 0) (void)!setpriority(PRIO_PROCESS, 0, 19); }
@@ -752,8 +768,19 @@ int main(int argc, char** argv) {
 #endif
     // flush once a second: a run killed by `timeout` otherwise loses its last 64 KiB of log (run83 lost its ending)
     CloseHandle(CreateThread(nullptr, 0, [](LPVOID) -> DWORD { for (;;) { Sleep(1000); fflush(stdout); fflush(stderr); } }, nullptr, 0, nullptr));
+#ifdef _WIN32
+    if (argc == 2 && !strcmp(argv[1], "--prepare-shaders")) {
+        // No images, guest heap, save mounts, guest code or gameplay are loaded.
+        g_rt_heap_base = 0x1000000000ull;
+        _putenv_s("LARECOMP_HIDDEN", "1");
+        _putenv_s("TOTK_WARMUP", "1");
+        int result = inksplash_prepare_shaders();
+        fflush(stdout); fflush(stderr);
+        ExitProcess(result); // preserve failures; the gameplay atexit handler exits with zero
+    }
+#endif
     // the decompressed NSO images (tools/nso.py): argv[1], else $TOTK_IMG, else <exe dir>/data/img
-    std::string dir = argc > 1 ? argv[1] : getenv("TOTK_IMG") && *getenv("TOTK_IMG") ? getenv("TOTK_IMG") : std::string(rt_exe_dir()) + "/data/img";
+    std::string dir = !portable.empty()?portable+"/cache/build/img":argc > 1 ? argv[1] : getenv("TOTK_IMG") && *getenv("TOTK_IMG") ? getenv("TOTK_IMG") : std::string(rt_exe_dir()) + "/data/img";
     if (g_imp_count > (u64)kMaxImports) die("too many imports %llu", g_imp_count);
     for (u32 i = 0; i < g_imp_count; i++) g_imp_index[g_imp_names[i]] = i;
 
@@ -764,6 +791,7 @@ int main(int argc, char** argv) {
     load_module(g_sdk, dir + "/sdk.bin");
     relocate(g_sdk);
     relocate(g_main);
+    inksplash_ach_init(g_main.base,g_main.size);
 
     // function table: every FDE start, plus the import fake addresses
     g_ftab_n = (g_imp_fake - MAIN_BASE) / 4 + kMaxImports + kMaxHostFns;

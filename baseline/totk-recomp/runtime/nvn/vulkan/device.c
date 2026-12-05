@@ -333,6 +333,8 @@ static void create_device(void) {
     b->samplerAnisotropy = h->samplerAnisotropy;
     b->textureCompressionBC = h->textureCompressionBC;
     b->shaderInt64 = h->shaderInt64;
+    b->shaderStorageImageExtendedFormats = h->shaderStorageImageExtendedFormats;
+    b->shaderStorageImageWriteWithoutFormat = h->shaderStorageImageWriteWithoutFormat;
     b->shaderFloat64 = h->shaderFloat64;  // DADD/DMUL/DFMA/F2F.F64 ('material' VS with double-precision positions)
     b->depthBiasClamp = h->depthBiasClamp;
     b->depthClamp = h->depthClamp;
@@ -1556,4 +1558,12 @@ int ui_run(void) {
         }
         menu_apply_window_requests(window);
     }
+}
+
+int inksplash_prepare_shaders(void) {
+    extern void nvn_prepare_shader_modes(void);
+    extern int vk_prepare_shaders_only(void);
+    nvn_prepare_shader_modes();
+    ui_window_init();
+    return vk_prepare_shaders_only();
 }

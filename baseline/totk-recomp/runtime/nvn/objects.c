@@ -5,6 +5,7 @@
 
 #include "glue.h"  // TotK: was ../kernel.h
 #include "nvn.h"
+#include "../achievements.h"
 
 void renderer_sync(void);
 
@@ -89,6 +90,7 @@ NVN(nvnDeviceGetSeparateSamplerHandle) { RET((A(1) & 0xFFF) << 20); }
 NVN(nvnDeviceInstallDebugCallback) { (void)c; }
 NVN(nvnDeviceGenerateDebugDomainId) { RET(1); }
 static uint32_t window_origin, depth_mode;
+void nvn_prepare_shader_modes(void) { window_origin = 1; depth_mode = 0; } // S3: same modes as the game, no guest boot
 RT_ON_RESET(nvn_device_reset) { window_origin = depth_mode = 0; }  // (the next boot sets its own)
 NVN(nvnDeviceSetWindowOriginMode) { window_origin = (uint32_t)A(1); LOG("[nvn] window origin mode %u\n", window_origin); }
 uint32_t nvn_window_origin(void) { return window_origin; }
@@ -1053,6 +1055,7 @@ NVN(nvnQueuePresentTexture) {
         else backend_present(HOST(NvnTexture, w->textures[i]));
     }
     g_presents++;
+    inksplash_ach_frame();
     if (g_presents <= 8) trace_present_interval("present", (uint32_t)w->interval);
     vi_present_pace(w->interval);
     static uint64_t n, n_last; static double t_last;    // frame pacing: one line per ~2 s of wall time

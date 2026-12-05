@@ -6,6 +6,7 @@
 #include "hid_gyro_cal.h"
 #include "host_mouse.h"
 #include "mouse_aim.h"
+#include "pc_bindings.h"
 #include <chrono>
 #include <windows.h>
 #ifndef _WIN32
@@ -916,6 +917,12 @@ static void skip_restart() {
 }
 #endif
 #ifdef _WIN32
+static bool host_has_focus() {
+    const char* bg=getenv("TOTK_BACKGROUND_INPUT");if(bg&&*bg=='1')return true;
+    DWORD pid=0;HWND window=GetForegroundWindow();
+    return window&&GetWindowThreadProcessId(window,&pid)&&pid==GetCurrentProcessId();
+}
+#include "sdl_input_win.h"
 static std::atomic<HostMouseReader> g_host_mouse_reader{nullptr};
 extern "C" void host_mouse_set_reader(HostMouseReader reader) { g_host_mouse_reader.store(reader, std::memory_order_release); }
 extern "C" int host_mouse_read(int* dx, int* dy) {
@@ -935,18 +942,18 @@ static void keyboard_read(HostInput* in) {
         {'R', BtnR}, {'Z', BtnZL}, {'C', BtnZR}, {'V', BtnLS}, {'G', BtnRS}, {VK_ESCAPE, BtnPlus}, {'M', BtnMinus},
         {'1', BtnLeft}, {'2', BtnUp}, {'3', BtnRight}, {'4', BtnDown}};
     if (pc) {
-        static const struct { int vk; u64 b; } pc_keys[] = {
-            {VK_SPACE, BtnB}, {VK_SHIFT, BtnZL}, {'F', BtnR}, {'E', BtnA}, {VK_RETURN, BtnA},
-            {'Q', BtnL}, {'V', BtnLS}, {'G', BtnRS}, {VK_ESCAPE, BtnPlus}, {'M', BtnMinus},
-            {VK_UP, BtnUp}, {VK_DOWN, BtnDown}, {VK_LEFT, BtnLeft}, {VK_RIGHT, BtnRight}, {'Y', BtnY}};
-        for (auto& k : pc_keys) if (down(k.vk)) in->buttons |= k.b;
+        static const PcBindings bindings(getenv("TOTK_BINDINGS_FILE"));
         int dx = 0, dy = 0;
         auto now_mouse = std::chrono::steady_clock::now();
         double dt = std::chrono::duration<double>(now_mouse - last_mouse).count();
         last_mouse = now_mouse;
-        if (host_mouse_read(&dx, &dy)) {
-            if (down(VK_LBUTTON)) in->buttons |= BtnZR;
-            if (down(VK_RBUTTON)) in->buttons |= BtnZL;
+        bool captured=host_mouse_read(&dx,&dy)!=0;
+        struct {const char* action;u64 button;} buttons[]={{"fire",BtnZR},{"swim",BtnZL},{"jump",BtnB},{"bomb",BtnR},
+            {"confirm",BtnA},{"camera_reset",BtnY},{"menu",BtnPlus},{"map",BtnMinus},{"special",BtnRS},{"sub",BtnL}};
+        for(auto& b:buttons)if(bindings.down(b.action,down,captured))in->buttons|=b.button;
+        if(down(VK_UP))in->buttons|=BtnUp;if(down(VK_DOWN))in->buttons|=BtnDown;
+        if(down(VK_LEFT))in->buttons|=BtnLeft;if(down(VK_RIGHT))in->buttons|=BtnRight;
+        if (captured) {
             static const float sensitivity = getenv("TOTK_MOUSE_SENS") ? (float)atof(getenv("TOTK_MOUSE_SENS")) : 2;
             mouse.update(dx, dy, dt, sensitivity, in->rx, in->ry);
         } else mouse.reset();
@@ -962,9 +969,11 @@ static void keyboard_read(HostInput* in) {
     g_f2_down = down(VK_F2);   // skip-opening toggle (host_input)
     g_f10_down = down(VK_F10);   // Graphics menu (hle_osd.cpp)
     auto axis = [&](int neg, int pos, int neg2, int pos2) { return (down(pos) || down(pos2) ? 1 : 0) - (down(neg) || down(neg2) ? 1 : 0); };
-    int mx = axis('A', 'D', 0, 0), my = axis('S', 'W', 0, 0);
-    int cx = pc ? axis('J', 'L', 0, 0) : axis(VK_LEFT, VK_RIGHT, 'J', 'L');
-    int cy = pc ? axis('K', 'I', 0, 0) : axis(VK_DOWN, VK_UP, 'K', 'I');
+    static const PcBindings bindings(getenv("TOTK_BINDINGS_FILE"));
+    int mx=pc?(int)bindings.down("right",down)-(int)bindings.down("left",down):axis('A','D',0,0);
+    int my=pc?(int)bindings.down("forward",down)-(int)bindings.down("back",down):axis('S','W',0,0);
+    int cx = pc ? (int)bindings.down("camera_right",down)-(int)bindings.down("camera_left",down) : axis(VK_LEFT, VK_RIGHT, 'J', 'L');
+    int cy = pc ? (int)bindings.down("camera_up",down)-(int)bindings.down("camera_down",down) : axis(VK_DOWN, VK_UP, 'K', 'I');
     float walk = down(VK_CONTROL) ? 0.45f : 1.0f;
     if (mx || my) {   // keys win over the pad stick while held
         float k = 32767.0f * walk / sqrtf((float)(mx * mx + my * my));
@@ -1111,7 +1120,16 @@ static HostInput host_input() {
         HostInput in = {};
         // Opt-in test isolation: deterministic scripted captures must not merge physical pad input.
         static const bool test_input_only = getenv("TOTK_TEST_INPUT_ONLY") != nullptr;
-        if (!test_input_only) { pad_read(&in); hidpad_read(&in); }
+        if (!test_input_only
+#ifdef _WIN32
+            && host_has_focus()
+#endif
+        ) {
+#ifdef _WIN32
+            if(win_sdl_pad().read(&in))rumble_start();else
+#endif
+            {pad_read(&in);hidpad_read(&in);}
+        }
         g_f2_down = false;
         if (!test_input_only) keyboard_read(&in);
         vpad_poll(); vpad_merge(in);   // host sequencer (TOTK_PAD_FILE)
@@ -1604,6 +1622,7 @@ static void rumble_thread() {
         if (gain > 0) vib::gather(v, now);
         float lo = fminf(1.0f, fmaxf(motor_amp(v[0].alo, v[0].flo, false), motor_amp(v[1].alo, v[1].flo, false)) * gain);
         float hi = fminf(1.0f, fmaxf(motor_amp(v[0].ahi, v[0].fhi, true), motor_amp(v[1].ahi, v[1].fhi, true)) * gain);
+        if(win_sdl_pad().available){win_sdl_pad().rumble_lo=(unsigned)lrintf(lo*65535);win_sdl_pad().rumble_hi=(unsigned)lrintf(hi*65535);}
         bool any = lo > 0.004f || hi > 0.004f;
         if (any && first < 3) {
             first++;
@@ -1688,7 +1707,10 @@ static void rumble_thread() {
     }
 }
 #endif
-static void rumble_start() { std::thread(rumble_thread).detach(); }
+static void rumble_start() {
+    static std::once_flag started;
+    std::call_once(started, [] { std::thread(rumble_thread).detach(); });
+}
 
 struct SixAxisState {       // delta_time, sampling_number, accel, gyro, angle, direction (3x3), attributes
     s64 delta_time, sampling_number; float acc[3], gyro[3], angle[3], dir[9]; u32 attributes, reserved;
@@ -1711,6 +1733,9 @@ HLE_AS(hid_GetSixAxisSensorStates, "_ZN2nn3hid22GetSixAxisSensorStatesEPNS0_18Si
     SixAxisState* s = (SixAxisState*)c->x[0]; s32 n = (s32)c->x[1];
     const u32 handle = *(u32*)c->x[2];
     HidPad* p = imu_pad(handle);
+#ifdef _WIN32
+    if(!host_has_focus())p=nullptr;
+#endif
     if (p) p->gyro_mode.store(gyro_drift_mode(handle), std::memory_order_relaxed);
     s32 k = 0;
     u64 source_sample = 0;

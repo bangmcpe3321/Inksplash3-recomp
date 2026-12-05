@@ -11,6 +11,7 @@
 static auto& imports() { static std::unordered_map<std::string, GuestFn> table; return table; }
 HleReg::HleReg(const char* name, GuestFn fn) { imports()[name] = fn; }
 extern "C" uint64_t nvn_present_count() { return 0; }
+extern "C" void inksplash_ach_save_loaded() {}
 static void call(const char* symbol, Ctx& c) { imports().at(symbol)(&c); }
 
 int main(int argc, char** argv) {

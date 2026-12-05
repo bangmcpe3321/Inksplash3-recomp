@@ -3,6 +3,8 @@
 // save/cache/temporary storage -> userdata/<kind>. Paths are "<mount>:/a/b".
 #include "hle.h"
 #include "dlc_catalog.h"
+#include "achievements.h"
+#include "portable_data.h"
 #include <windows.h>
 #include <cstdio>
 #include <string>
@@ -30,8 +32,9 @@ static std::string data_home() {
     return (x && *x ? std::string(x) : std::string(h && *h ? h : ".") + "/.local/share") + "/totk-recomp";
 #endif
 }
-static const std::string kRomStr  = env_or("TOTK_ROMFS", std::string(rt_exe_dir()) + "/data/romfs");
-static const std::string kUserStr = env_or("TOTK_USERDATA", data_home() + "/userdata");
+static const std::string kPortableData = portable_data_root(rt_exe_dir());
+static const std::string kRomStr  = kPortableData.empty()?env_or("TOTK_ROMFS", std::string(rt_exe_dir()) + "/data/romfs"):kPortableData+"/game/romfs";
+static const std::string kUserStr = kPortableData.empty()?env_or("TOTK_USERDATA", data_home() + "/userdata"):kPortableData+"/userdata";
 static const char* kRomDir  = kRomStr.c_str();
 static const char* kUserDir = kUserStr.c_str();
 static const std::string kOverlayDir = env_or("TOTK_OVERLAY", std::string(rt_exe_dir()) + "/data/overlay/romfs");
@@ -260,8 +263,8 @@ HLE_AS(fs_MountRom, "_ZN2nn2fs8MountRomEPKcPvm") { mount((const char*)c->x[0], k
 HLE_AS(fs_MountSaveData, "_ZN2nn2fs13MountSaveDataEPKcRKNS_7account3UidE") { mount((const char*)c->x[0], std::string(kUserDir) + "/save"); c->x[0] = 0; }
 HLE_AS(fs_MountSaveDataReadOnly, "_ZN2nn2fs21MountSaveDataReadOnlyEPKcNS_13ApplicationIdERKNS_7account3UidE") { mount((const char*)c->x[0], std::string(kUserDir) + "/save"); c->x[0] = 0; }
 HLE_AS(fs_IsSaveDataExisting, "_ZN2nn2fs18IsSaveDataExistingENS_13ApplicationIdERKNS_7account3UidE") { c->x[0] = 1; }
-HLE_AS(fs_MountTemporaryStorage, "_ZN2nn2fs21MountTemporaryStorageEPKc") { mount((const char*)c->x[0], std::string(kUserDir) + "/temp"); c->x[0] = 0; }
-HLE_AS(fs_MountCacheStorage, "_ZN2nn2fs17MountCacheStorageEPKci") { mount((const char*)c->x[0], std::string(kUserDir) + "/cache" + std::to_string((int)c->x[1])); c->x[0] = 0; }
+HLE_AS(fs_MountTemporaryStorage, "_ZN2nn2fs21MountTemporaryStorageEPKc") { mount((const char*)c->x[0], (kPortableData.empty()?std::string(kUserDir):kPortableData+"/cache") + "/temp"); c->x[0] = 0; }
+HLE_AS(fs_MountCacheStorage, "_ZN2nn2fs17MountCacheStorageEPKci") { mount((const char*)c->x[0], (kPortableData.empty()?std::string(kUserDir):kPortableData+"/cache") + "/cache" + std::to_string((int)c->x[1])); c->x[0] = 0; }
 HLE_AS(fs_CreateCacheStorage, "_ZN2nn2fs18CreateCacheStorageEill") { c->x[0] = 0; }
 HLE_AS(fs_DeleteCacheStorage, "_ZN2nn2fs18DeleteCacheStorageEi") { c->x[0] = 0; }
 HLE_AS(fs_OpenCacheStorageList, "_ZN2nn2fs20OpenCacheStorageListEPNS0_22CacheStorageListHandleE") { *(u64*)c->x[0] = 1; c->x[0] = 0; }
@@ -283,6 +286,7 @@ HLE_AS(fs_OpenFile, "_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci") {
     if (g_trace_fs || g_open_logged < 40 || h == kNoFile) {
         g_open_logged++; printf("[fs] OpenFile %s mode %d%s\n", p, mode, h == kNoFile ? " -> NOT FOUND" : "");
     }
+    if(h!=kNoFile&&std::string(p).find(":/save.dat")!=std::string::npos&&(mode&1))inksplash_ach_save_loaded();
     if (h == kNoFile) { c->x[0] = kPathNotFound; return; }
     g_opens_ok++;
     std::lock_guard<std::mutex> l(g_h_mtx);

@@ -7,7 +7,7 @@
 // biquad, buffer mixer, delay; reverb / I3DL2 reverb / light limiter pass the dry signal (TODO).
 // Struct layouts: research/sweep/w18_nn_audio_api.md (WaveBuffer 0x30, AdpcmParameter u16[16], AdpcmContext 6 B,
 // BiquadFilterParameter 0xC, PlayState Play 0 / Stop 1 / Pause 2, SampleFormat PcmInt16 2 / PcmFloat 5 / Adpcm 6).
-// Env: TOTK_AUDIO=null (no device, old pacing only), TOTK_AUX=interleaved (default)|planar|bypass, TOTK_AUDIO_LOG=1 (calls),
+// Env: TOTK_AUDIO=null (no device, old pacing only), TOTK_AUX=planar (default)|interleaved|bypass, TOTK_AUDIO_LOG=1 (calls),
 // TOTK_VOLUME=<0..2> master gain.
 // History: run82 OpenAudioRenderer UNIMPL blocked the audio thread forever (event never signalled); run84 a 0-sample
 // looping buffer spun under the lock. Both handled below (event ticks per frame; empty loops produce silence).
@@ -46,7 +46,7 @@ std::atomic<u64> g_event{0}, g_frames{0}, g_appends{0}, g_releases{0};
 std::atomic<bool> g_running{false};
 bool g_log = getenv("TOTK_AUDIO_LOG") != nullptr;
 float g_master = getenv("TOTK_VOLUME") ? (float)atof(getenv("TOTK_VOLUME")) : 1.0f;
-int g_aux_mode = [] { const char* e = getenv("TOTK_AUX"); return !e ? 2 : !strcmp(e, "bypass") ? 0 : !strcmp(e, "planar") ? 1 : 2; }();   // default interleaved (run220)
+int g_aux_mode = [] { const char* e = getenv("TOTK_AUX"); return e && !strcmp(e, "bypass") ? 0 : e && !strcmp(e, "interleaved") ? 2 : 1; }();
 std::atomic<int> g_logs{0};
 #define ALOG(...) do { if (g_log && g_logs++ < 3000) printf(__VA_ARGS__); } while (0)
 
@@ -72,6 +72,7 @@ struct Effect {
     u64 buffer = 0, size = 0;
     // aux: host rings of s32 samples
     std::vector<s32> send, ret; size_t send_w = 0, send_r = 0, ret_w = 0, ret_r = 0; bool returned = false;
+    size_t aux_samples = 0; u64 bad_returns = 0;
     // biquad
     s16 num[3] = {16384, 0, 0}, den[2] = {0, 0}; float bq_s[kMaxCh][2] = {};
     // buffer mixer
@@ -281,6 +282,20 @@ void effect_run(Effect& e, Mix* m, int n) {
         size_t avail = e.ret_w - e.ret_r;
         if (e.returned && avail >= (size_t)e.count * n) {
             size_t rc = e.ret.size();
+            // Saturated DSP output (seen as +/-65536 in Splatsville) must not
+            // turn the whole downstream mix into a square wave. Keep the dry
+            // block and log it so a guest-effect failure remains diagnosable.
+            bool invalid = false;
+            for (size_t i = 0; i < (size_t)e.count * n; ++i) {
+                s32 x = e.ret[(e.ret_r + i) % rc];
+                if (x > 0x7fffff || x < -0x800000) { invalid = true; break; }
+            }
+            if (invalid) {
+                e.ret_r += (size_t)e.count * n;
+                if (++e.bad_returns <= 4 || e.bad_returns % 2000 == 0)
+                    printf("[audio] invalid aux return on mix %llx, keeping dry block (%llu)\n", (unsigned long long)e.mix, (unsigned long long)e.bad_returns);
+                copy_through(); return;
+            }
             for (int k = 0; k < e.count; k++) {
                 int b = e.out[k]; if (b < 0 || b >= m->nbuf) continue;
                 for (int i = 0; i < n; i++) {
@@ -868,7 +883,16 @@ static void eff_remove(Ctx* c) {
 static void eff_io_set(Ctx* c) {        // (effect, const int8* in, const int8* out, int count)
     std::lock_guard<std::mutex> l(g_mtx); Effect& e = eff(c->x[0]); e.count = std::clamp((int)c->x[3], 0, kMaxCh);
     memcpy(e.in, (const void*)c->x[1], e.count); memcpy(e.out, (const void*)c->x[2], e.count);
-    if (e.kind == E_AUX && e.send.empty()) { size_t cap = std::max<size_t>((size_t)g_count * e.count * 8, 4096); e.send.assign(cap, 0); e.ret.assign(cap, 0); }
+    if (e.kind == E_AUX) {
+        // SDK 20: AddAux computes frame slots from the supplied buffer size;
+        // SetAuxInputOutput rounds those slots to a whole number of channels.
+        // GetAuxSampleCount reports capacity, not unread data. The game divides
+        // this by channels * queued blocks to size each planar DSP block.
+        size_t slots = e.size > 128 ? (e.size - 128) / (sizeof(s32) * g_count) : 0;
+        size_t cap = e.count ? slots / e.count * e.count * g_count : 0;
+        e.send.assign(cap, 0); e.ret.assign(cap, 0);
+        e.send_w = e.send_r = e.ret_w = e.ret_r = 0; e.returned = false;
+    }
 }
 static void eff_io_get(Ctx* c) {        // (effect, int8* in, int8* out, int* count, int max)
     std::lock_guard<std::mutex> l(g_mtx); Effect& e = eff(c->x[0]); int n = std::min(e.count, (int)c->x[4]);
@@ -890,21 +914,32 @@ static void eff_io_get(Ctx* c) {        // (effect, int8* in, int8* out, int* co
 #define EFF_IOGET(id, sym) HLE_AS(id, sym) { eff_io_get(c); }
 
 // aux
-EFF_ADD(audio_AddAuxSub, "_ZN2nn5audio6AddAuxEPNS0_19AudioRendererConfigEPNS0_7AuxTypeEPNS0_10SubMixTypeEPvS7_m", E_AUX, false)
-EFF_ADD(audio_AddAuxFinal, "_ZN2nn5audio6AddAuxEPNS0_19AudioRendererConfigEPNS0_7AuxTypeEPNS0_12FinalMixTypeEPvS7_m", E_AUX, false)
+static void aux_add(Ctx* c) {
+    u64 bytes = c->x[5];
+    eff_add(c, E_AUX, c->x[2], c->x[3], bytes);
+    std::lock_guard<std::mutex> l(g_mtx);
+    Effect& e = eff(c->x[1]);
+    e.aux_samples = bytes > 128 ? ((bytes - 128) / sizeof(s32) & ~size_t(15)) / g_count * g_count : 0;
+}
+HLE_AS(audio_AddAuxSub, "_ZN2nn5audio6AddAuxEPNS0_19AudioRendererConfigEPNS0_7AuxTypeEPNS0_10SubMixTypeEPvS7_m") { aux_add(c); }
+HLE_AS(audio_AddAuxFinal, "_ZN2nn5audio6AddAuxEPNS0_19AudioRendererConfigEPNS0_7AuxTypeEPNS0_12FinalMixTypeEPvS7_m") { aux_add(c); }
 EFF_REMOVE(audio_RemoveAuxSub, "_ZN2nn5audio9RemoveAuxEPNS0_19AudioRendererConfigEPNS0_7AuxTypeEPNS0_10SubMixTypeE")
 EFF_REMOVE(audio_RemoveAuxFinal, "_ZN2nn5audio9RemoveAuxEPNS0_19AudioRendererConfigEPNS0_7AuxTypeEPNS0_12FinalMixTypeE")
-EFF_ENABLE(audio_SetAuxEnabled, "_ZN2nn5audio13SetAuxEnabledEPNS0_7AuxTypeEb")
+HLE_AS(audio_SetAuxEnabled, "_ZN2nn5audio13SetAuxEnabledEPNS0_7AuxTypeEb") {
+    std::lock_guard<std::mutex> l(g_mtx); Effect& e = eff(c->x[0]); e.enabled = (c->x[1] & 1) != 0;
+    // SDK resets both ring cursors even when the enable value is unchanged.
+    e.send_w = e.send_r = e.ret_w = e.ret_r = 0; e.returned = false;
+}
 EFF_ISEN(audio_IsAuxEnabled, "_ZN2nn5audio12IsAuxEnabledEPKNS0_7AuxTypeE")
 EFF_TRUE(audio_IsAuxRemovable, "_ZN2nn5audio14IsAuxRemovableEPKNS0_7AuxTypeE")
 EFF_IO(audio_SetAuxInputOutput, "_ZN2nn5audio17SetAuxInputOutputEPNS0_7AuxTypeEPKaS4_i")
 HLE_AS(audio_GetAuxSampleCount, "_ZN2nn5audio17GetAuxSampleCountEPKNS0_7AuxTypeE") {
-    std::lock_guard<std::mutex> l(g_mtx); Effect& e = eff(c->x[0]); c->x[0] = (u64)(e.send_w - e.send_r);
+    std::lock_guard<std::mutex> l(g_mtx); c->x[0] = eff(c->x[0]).aux_samples;
 }
-// Count convention (main 0x29de0e8, the game's aux pump; measured run220): aux+0x20 = channels (6), aux+0x24 = frames
-// (5); blocks = GetAuxSampleCount / (6 * 5), Read/Write count = 6 * blocks (288 of 1440 available) -> counts are ALL
-// channels and always a multiple of the channel count = interleaved samples. Treating the count as per channel
-// (TOTK_AUX_COUNT=perch) wrote 6x past the game's buffer and crashed (run220).
+// SDK20 Read/WriteAuxBuffer counts are total samples. The v12 main+0x4800cd0
+// pump divides the configured capacity by channels * queued blocks; that sizes
+// planar blocks, and does not imply interleaving. Never multiply the normal API
+// count by channels (doing so overwrites the guest's destination).
 static bool g_aux_total = !(getenv("TOTK_AUX_COUNT") && !strcmp(getenv("TOTK_AUX_COUNT"), "perch"));
 static double rms_s32(const s32* p, size_t n) { double a = 0; for (size_t i = 0; i < n; i++) a += (double)p[i] * p[i]; return n ? sqrt(a / n) : 0; }
 HLE_AS(audio_ReadAuxSendBuffer, "_ZN2nn5audio17ReadAuxSendBufferEPNS0_7AuxTypeEPii") {
@@ -923,11 +958,12 @@ HLE_AS(audio_ReadAuxSendBuffer, "_ZN2nn5audio17ReadAuxSendBufferEPNS0_7AuxTypeEP
 HLE_AS(audio_WriteAuxReturnBuffer, "_ZN2nn5audio20WriteAuxReturnBufferEPNS0_7AuxTypeEPKii") {
     std::lock_guard<std::mutex> l(g_mtx); u64 aux = c->x[0]; Effect& e = eff(aux); const s32* in = (const s32*)c->x[1];
     int count = std::max(0, (int)c->x[2]); size_t mul = g_aux_total ? 1 : (size_t)std::max(1, e.count);
-    size_t n = (size_t)count * mul, cap = e.ret.size();
+    size_t cap = e.ret.size();
     if (!cap) { c->x[0] = 0; return; }
+    size_t n = std::min((size_t)count * mul, cap - (e.ret_w - e.ret_r)) / mul * mul;
     for (size_t i = 0; i < n; i++) e.ret[(e.ret_w + i) % cap] = in[i];
-    e.ret_w += n; if (e.ret_w - e.ret_r > cap) e.ret_r = e.ret_w - cap;
-    e.returned = true; c->x[0] = (u64)count;
+    e.ret_w += n;
+    e.returned = e.returned || n != 0; c->x[0] = n / mul;
     static std::atomic<int> logged{0};
     int k = logged++;
     if (k < 8 || k % 4000 == 0) printf("[audio] WriteAuxReturnBuffer %llx: count %d -> %zu samples, rms %.0f\n", (unsigned long long)aux, count, n, rms_s32(in, n));

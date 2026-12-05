@@ -27,3 +27,4 @@ bool renderer_texture_gpu_owned(NvnTexture *t) { (void)t; return false; }
 uint64_t renderer_present_count(void) { return 0; }
 void tex_watch_add(uint64_t addr, uint64_t size) { (void)addr; (void)size; }
 bool tex_watched(uint64_t addr) { (void)addr; return false; }
+int inksplash_prepare_shaders(void) { return 2; } // no GPU compiler in a null-renderer build

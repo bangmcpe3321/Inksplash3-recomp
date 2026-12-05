@@ -5,7 +5,11 @@
 #include <string.h>
 #include <vma/vk_mem_alloc.h>
 
-struct VmaAllocator_T { VkDevice dev; VkPhysicalDeviceMemoryProperties mp; uint64_t vram_cap; uint32_t vram_heap; };
+struct VmaAllocator_T {
+    VkDevice dev; VkPhysicalDevice phys; VkPhysicalDeviceMemoryProperties mp;
+    uint64_t vram_cap; uint32_t vram_heap;
+    bool budget_supported; _Atomic uint64_t budget_cap; _Atomic uint32_t budget_allocations;
+};
 struct VmaAllocation_T { VkDeviceMemory mem; void *mapped; uint32_t type; VkDeviceSize size; uint32_t tag; };
 // Live bytes per caller tag (Deck d16 2026-10-16: 3 GB asked for in a 1 GB VRAM carve-out; which kind of image holds it?).
 // The caller sets vma_shim_tag around a create (textures.c: 1 ASTC decoded to RGBA8, 2 other texture images, 3 block shadows).
@@ -25,9 +29,30 @@ uint32_t vma_shim_heaps(VmaAllocator a, uint64_t *bytes, uint32_t *count, uint64
     return a->mp.memoryHeapCount;
 }
 
+// The OS budget includes other applications and driver allocations. Reserve
+// 256 MiB beyond those bytes rather than filling the physical heap and forcing
+// WDDM to page every frame. Explicit LARECOMP_VRAM_CAP_MB remains an override.
+static uint64_t available_budget(uint64_t budget, uint64_t usage, uint64_t ours) {
+    uint64_t external = usage > ours ? usage - ours : 0, reserve = 256ull << 20;
+    return budget > external && budget - external > reserve ? budget - external - reserve : 1;
+}
+static uint64_t allocation_cap(VmaAllocator a) {
+    if (!a->budget_supported) return a->vram_cap;
+    // Refresh every 64 allocations, not every image or draw.
+    if ((a->budget_allocations++ & 63) == 0) {
+        VkPhysicalDeviceMemoryBudgetPropertiesEXT budget = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
+        VkPhysicalDeviceMemoryProperties2 props = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2, .pNext = &budget};
+        vkGetPhysicalDeviceMemoryProperties2(a->phys, &props);
+        uint32_t h = a->vram_heap;
+        if (budget.heapBudget[h]) a->budget_cap = available_budget(budget.heapBudget[h], budget.heapUsage[h], heap_bytes[h]);
+    }
+    return a->budget_cap;
+}
+
 VkResult vmaCreateAllocator(const VmaAllocatorCreateInfo *ci, VmaAllocator *out) {
     VmaAllocator a = calloc(1, sizeof *a);
     a->dev = ci->device;
+    a->phys = ci->physicalDevice;
     vkGetPhysicalDeviceMemoryProperties(ci->physicalDevice, &a->mp);
     // VRAM cap on an integrated GPU (Steam Deck: a 1 GB carve-out of the shared RAM). amdgpu does not fail a VRAM allocation
     // when the carve-out is full: it evicts other buffers (ours and the compositor's) to GTT and moves them back at later
@@ -45,6 +70,23 @@ VkResult vmaCreateAllocator(const VmaAllocatorCreateInfo *ci, VmaAllocator *out)
     if (e) cap = strtoull(e, NULL, 0) << 20;
     else if (pp.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU && hs) cap = hs - (hs / 2 < (384ull << 20) ? hs / 2 : 384ull << 20);
     a->vram_cap = cap;
+    // Drivers without the extension keep the old heap-based policy. Never
+    // chain an unsupported budget structure or override the user's cap.
+    if (!e && pp.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU && hs) {
+        uint32_t n = 0;
+        if (vkEnumerateDeviceExtensionProperties(a->phys, NULL, &n, NULL) == VK_SUCCESS) {
+            VkExtensionProperties *extensions = calloc(n, sizeof *extensions);
+            if (extensions && vkEnumerateDeviceExtensionProperties(a->phys, NULL, &n, extensions) == VK_SUCCESS)
+                for (uint32_t i = 0; i < n; ++i)
+                    if (!strcmp(extensions[i].extensionName, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME)) a->budget_supported = true;
+            free(extensions);
+        }
+        if (a->budget_supported) {
+            a->budget_cap = hs > (512ull << 20) ? hs - (512ull << 20) : hs / 2;
+            cap = allocation_cap(a);
+            fprintf(stderr, "[vma] OS-budget-aware VRAM allocation: initial cap %llu MB (256 MB reserve)\n", (unsigned long long)(cap >> 20));
+        }
+    }
     if (cap) fprintf(stderr, "[vma] VRAM cap %llu MB of the %llu MB device-local heap %u (LARECOMP_VRAM_CAP_MB): allocations past it go to the other heap\n",
                      (unsigned long long)(cap >> 20), (unsigned long long)(hs >> 20), a->vram_heap);
     *out = a;
@@ -76,7 +118,8 @@ static VkResult alloc_for(VmaAllocator a, VkMemoryRequirements req, const VmaAll
     // next best type of the same request is tried before giving up (`need` flags stay required, so the alias mirror's
     // DEVICE_LOCAL buffer still fails cleanly and exec.c falls back).
     uint32_t bits = req.memoryTypeBits;
-    if (a->vram_cap && !(need & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) && heap_bytes[a->vram_heap] + req.size > a->vram_cap) {
+    uint64_t cap = allocation_cap(a);
+    if (cap && !(need & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) && heap_bytes[a->vram_heap] + req.size > cap) {
         uint32_t other = 0;
         for (uint32_t i = 0; i < a->mp.memoryTypeCount; i++)
             if (a->mp.memoryTypes[i].heapIndex != a->vram_heap) other |= 1u << i;

@@ -417,6 +417,7 @@ static void create_image_(NvnTexture *t, TexBackend *b) {
     VkImageUsageFlags usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     if (depthfmt) usage |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
     else if (format_supports(vf, VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)) usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    if (!depthfmt && format_supports(vf, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)) usage |= VK_IMAGE_USAGE_STORAGE_BIT;
     // (render targets the game also samples while they are bound: exec.c declares those feedback loops, device.c)
     if (g_vk.feedback_loop && (usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)))
         usage |= VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT;
@@ -1379,7 +1380,7 @@ VkImageView vk_view(NvnTexture *t, const NvnTextureView *v, bool has_view, bool 
     }
     VkImageViewType want = view_type_for(want_textype);
     VkImageViewType have = b->base_type;
-    if (b->samples > 1) return vk_dummy_view(want_textype);  // multisampled images can't be sampled as 2D
+    if ((b->samples > 1) != (want_textype == TEXTYPE_2D_MS)) return vk_dummy_view(want_textype);
     if (want == have) {
         if (have == VK_IMAGE_VIEW_TYPE_CUBE) nly = 6;
         return vk_image_view(b, want, fmt, lv0, nlv, ly0, nly, sw, aspect);
@@ -1406,6 +1407,42 @@ VkImageView vk_view(NvnTexture *t, const NvnTextureView *v, bool has_view, bool 
 }
 
 // 1x1 black textures for unbound slots, per type
+static uint32_t storage_texel_bytes(VkFormat f) {
+    if(f>=VK_FORMAT_R8_UNORM && f<=VK_FORMAT_R8_SRGB)return 1;
+    if(f>=VK_FORMAT_R8G8_UNORM && f<=VK_FORMAT_R8G8_SRGB)return 2;
+    if(f>=VK_FORMAT_R8G8B8A8_UNORM && f<=VK_FORMAT_A8B8G8R8_SRGB_PACK32)return 4;
+    if(f>=VK_FORMAT_A2R10G10B10_UNORM_PACK32 && f<=VK_FORMAT_A2B10G10R10_SINT_PACK32)return 4;
+    if(f>=VK_FORMAT_R16_UNORM && f<=VK_FORMAT_R16_SFLOAT)return 2;
+    if(f>=VK_FORMAT_R16G16_UNORM && f<=VK_FORMAT_R16G16_SFLOAT)return 4;
+    if(f>=VK_FORMAT_R16G16B16A16_UNORM && f<=VK_FORMAT_R16G16B16A16_SFLOAT)return 8;
+    if(f>=VK_FORMAT_R32_UINT && f<=VK_FORMAT_R32_SFLOAT)return 4;
+    if(f>=VK_FORMAT_R32G32_UINT && f<=VK_FORMAT_R32G32_SFLOAT)return 8;
+    if(f>=VK_FORMAT_R32G32B32A32_UINT && f<=VK_FORMAT_R32G32B32A32_SFLOAT)return 16;
+    if(f==VK_FORMAT_B10G11R11_UFLOAT_PACK32)return 4;
+    return 0;
+}
+
+VkImageView vk_storage_view(NvnTexture *t,const NvnTextureView *v,bool has_view,const ShaderTexture *s) {
+    if (!t) return VK_NULL_HANDLE;
+    NvnTexture *owner=alias_writer(t);if(!owner)owner=t;
+    TexBackend *b=vk_tex(owner,false); // preserve existing texels for partial writes / atomic RMW
+    if (!has_view) v=NULL;
+    static const VkFormat raw[]={VK_FORMAT_R8_UINT,VK_FORMAT_R8_SINT,VK_FORMAT_R16_UINT,VK_FORMAT_R16_SINT,
+        VK_FORMAT_R32_UINT,VK_FORMAT_R32G32_UINT,VK_FORMAT_R32G32B32A32_UINT,VK_FORMAT_R32G32B32A32_UINT,VK_FORMAT_R32_SINT};
+    VkFormat fmt=s->image_write && !s->image_atomic ? v && (v->setmask&4)?vk_format(v->format):vk_format(t->format) : raw[s->image_size];
+    if (!(b->usage & VK_IMAGE_USAGE_STORAGE_BIT) || b->samples!=1 || b->aspect!=VK_IMAGE_ASPECT_COLOR_BIT ||
+        !format_supports(fmt,VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) || !storage_texel_bytes(fmt) || storage_texel_bytes(fmt)!=storage_texel_bytes(b->format)) return VK_NULL_HANDLE;
+    uint32_t level=v && (v->setmask&1)?v->base_level:0,layer=v && (v->setmask&2)?v->min_layer:0;
+    if(level>=b->levels || layer>=b->layers)return VK_NULL_HANDLE;
+    VkImageViewType type=view_type_for(s->type);
+    if(type!=b->base_type && !(type==VK_IMAGE_VIEW_TYPE_2D && b->base_type==VK_IMAGE_VIEW_TYPE_2D_ARRAY))return VK_NULL_HANDLE;
+    uint32_t layers=type==VK_IMAGE_VIEW_TYPE_2D_ARRAY?b->layers-layer:1;
+    if(v && (v->setmask&2) && v->num_layers && layers>v->num_layers)layers=v->num_layers;
+    VkImageView view=vk_image_view(b,type,fmt,level,1,layer,layers,IDENTITY,b->aspect);
+    if(view && s->image_write) {b->gpu_owned=true;alias_note_writer(owner);wb_note_render(owner,b);}
+    return view;
+}
+
 VkImageView vk_dummy_view(int textype) {
     static TexBackend dummies[10];
     static VkImageView views[10];
@@ -1418,7 +1455,7 @@ VkImageView vk_dummy_view(int textype) {
                             .imageType = vt == VK_IMAGE_VIEW_TYPE_3D ? VK_IMAGE_TYPE_3D
                                        : vt == VK_IMAGE_VIEW_TYPE_1D || vt == VK_IMAGE_VIEW_TYPE_1D_ARRAY ? VK_IMAGE_TYPE_1D : VK_IMAGE_TYPE_2D,
                             .format = VK_FORMAT_R8G8B8A8_UNORM, .extent = {1, 1, 1}, .mipLevels = 1, .arrayLayers = cube ? 6 : 1,
-                            .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
+                            .samples = textype == TEXTYPE_2D_MS ? VK_SAMPLE_COUNT_4_BIT : VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
                             .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT};
     VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
     VK_CHECK(vmaCreateImage(g_vk.vma, &ci, &ai, &b->image, &b->mem, NULL));

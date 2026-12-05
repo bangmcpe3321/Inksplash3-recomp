@@ -7,6 +7,7 @@
 
 #include "shaders.h"
 #include "spvgen.h"
+#include "spirv_cache.h"
 
 void vk_shaders_init(void) {  // (compilers are per thread: check shaderc works at all)
     shaderc_compiler_t c = shaderc_compiler_initialize();
@@ -44,12 +45,12 @@ static uint32_t *cache_load(uint64_t h, size_t *nwords) {
     uint32_t *d = n > 20 && n % 4 == 0 ? malloc((size_t)n) : NULL;
     if (d && fread(d, 1, (size_t)n, f) != (size_t)n) { free(d); d = NULL; }
     fclose(f);
-    if (d && d[0] != 0x07230203) { free(d); d = NULL; }
+    if (d && !spirv_cache_valid(d, (size_t)n / 4, -1)) { free(d); d = NULL; }
     if (d) *nwords = (size_t)n / 4;
     return d;
 }
 
-static void cache_store(uint64_t h, const uint32_t *spv, size_t nwords) {
+static void cache_store(uint64_t h, const uint32_t *spv, size_t nwords, int stage) {
     static int made;
     if (!made) { made = 1; mkdir("cache", 0755); mkdir("cache/spirv", 0755); }
     char path[64], tmp[80];
@@ -59,7 +60,20 @@ static void cache_store(uint64_t h, const uint32_t *spv, size_t nwords) {
     if (!f) return;
     bool ok = fwrite(spv, 4, nwords, f) == nwords;
     fclose(f);
-    if (!ok || rename(tmp, path) != 0) remove(tmp);  // (another thread may have stored it first)
+    if (!ok) { remove(tmp); return; }
+    if (rename(tmp, path) != 0) { // Windows rename cannot replace an existing cache entry.
+        size_t count = 0; uint32_t *old = cache_load(h, &count);
+        int model = stage == STAGE_VERTEX ? 0 : stage == STAGE_FRAGMENT ? 4 : 5;
+        bool valid = old && spirv_cache_valid(old, count, model);
+        free(old);
+        if (!valid) {
+            char backup[112];
+            snprintf(backup, sizeof backup, "%s.invalid.%llx", path, (unsigned long long)SDL_GetTicksNS());
+            (void)rename(path, backup); // keep invalid bytes for diagnosis, then publish the repair
+            if (rename(tmp, path) == 0) return;
+        }
+        remove(tmp); // a concurrent compiler may already have published the same source hash
+    }
 }
 
 // Vertex shaders: every float add/sub/mul/div/fma gets NoContraction, so no compiler fuses or splits them. Depth
@@ -186,6 +200,8 @@ uint32_t *vk_glsl_to_spirv(const char *src, int stage, const char *name, size_t 
     static int nocache = -1;
     if (nocache < 0) nocache = getenv("LARECOMP_VK_NO_SPIRV_CACHE") != NULL;
     uint32_t *out = nocache ? NULL : cache_load(h, nwords);
+    int model = stage == STAGE_VERTEX ? 0 : stage == STAGE_FRAGMENT ? 4 : 5;
+    if (out && !spirv_cache_valid(out, *nwords, model)) { free(out); out = NULL; }
     if (out) return add_float_preserve(out, nwords);
     {   // LARECOMP_SPIRV_MISSLOG=1: each cache miss's source -> cache/miss/<name>_<hash>.glsl (a shader whose source changes
         // between runs of the same route shows up as one name with several hashes; diff them)
@@ -206,7 +222,9 @@ uint32_t *vk_glsl_to_spirv(const char *src, int stage, const char *name, size_t 
     // 21,621-stage archive corpus) in ~1 ms instead of ~20; NULL = outside the subset -> shaderc. LARECOMP_SPVGEN=0 = off.
     static int sg = -1;
     if (sg < 0) { const char *e = getenv("LARECOMP_SPVGEN"); sg = !(e && *e == '0') && !getenv("LARECOMP_VK_OPT"); }
-    if (sg && (stage == STAGE_VERTEX || stage == STAGE_FRAGMENT)) {
+    // These constructs are outside spvgen's sampled-image-only type model.
+    bool extended_images = strstr(src,"sampler2DMS") || strstr(src,"imageLoad(") || strstr(src,"imageStore(") || strstr(src,"imageAtomic");
+    if (sg && !extended_images && (stage == STAGE_VERTEX || stage == STAGE_FRAGMENT)) {
         static int nsg, nfb;
         const char *why = "";
         out = spvgen(src, strlen(src), stage == STAGE_FRAGMENT, nwords, &why);
@@ -215,7 +233,7 @@ uint32_t *vk_glsl_to_spirv(const char *src, int stage, const char *name, size_t 
         if ((k & (k - 1)) == 0 && k >= 1024) LOG("[shader] spvgen %d modules, %d glslang fallbacks\n", nsg, nfb);
         if (out) {
             if (stage == STAGE_VERTEX && vs_nocontract()) out = no_contraction(out, nwords);
-            if (!nocache) cache_store(h, out, *nwords);
+            if (!nocache) cache_store(h, out, *nwords, stage);
             return add_float_preserve(out, nwords);
         }
     }
@@ -236,7 +254,7 @@ uint32_t *vk_glsl_to_spirv(const char *src, int stage, const char *name, size_t 
         memcpy(out, shaderc_result_get_bytes(r), n);
         *nwords = n / 4;
         if (stage == STAGE_VERTEX && vs_nocontract()) out = no_contraction(out, nwords);
-        if (!nocache) cache_store(h, out, *nwords);
+        if (!nocache) cache_store(h, out, *nwords, stage);
         out = add_float_preserve(out, nwords);
     }
     shaderc_result_release(r);
@@ -283,6 +301,7 @@ int vk_reflect(const uint32_t *spv, size_t n, VkBindingInfo *out, int max) {
             else if (w[2] == DEC_BUFFER_BLOCK) flags[w[1]] |= 2;
         } else if ((o == OP_TYPE_IMAGE || o == OP_TYPE_SAMPLER || o == OP_TYPE_SAMPLED_IMAGE || o == OP_TYPE_STRUCT) && wc >= 2 && w[1] < bound) {
             op[w[1]] = o;
+            if (o == OP_TYPE_IMAGE && wc >= 9) ref[w[1]] = w[7]; // Sampled: 2 means storage image
         } else if ((o == OP_TYPE_ARRAY || o == OP_TYPE_RUNTIME_ARRAY) && wc >= 3 && w[1] < bound) {
             op[w[1]] = o;
             ref[w[1]] = w[2];
@@ -305,7 +324,7 @@ int vk_reflect(const uint32_t *spv, size_t n, VkBindingInfo *out, int max) {
         VkDescriptorType dt;
         if (t >= bound) continue;
         if (op[t] == OP_TYPE_SAMPLED_IMAGE) dt = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-        else if (op[t] == OP_TYPE_IMAGE) dt = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+        else if (op[t] == OP_TYPE_IMAGE) dt = ref[t] == 2 ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
         else if (op[t] == OP_TYPE_SAMPLER) dt = VK_DESCRIPTOR_TYPE_SAMPLER;
         else if (op[t] == OP_TYPE_STRUCT && (sc[id] == SC_STORAGE_BUFFER || (flags[t] & 2))) dt = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         else if (op[t] == OP_TYPE_STRUCT && sc[id] == SC_UNIFORM) dt = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;

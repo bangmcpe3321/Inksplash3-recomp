@@ -4,7 +4,9 @@ param(
     [switch]$RuntimeOnly,
     [ValidateRange(1, 64)][int]$Jobs = 2,
     [ValidateRange(1, 64)][int]$GenJobs = 1,
-    [string]$VulkanSDK = $env:VULKAN_SDK
+    [string]$VulkanSDK = $env:VULKAN_SDK,
+    [string]$NativeToolchain,
+    [string]$ClangRoot
 )
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path $PSScriptRoot -Parent
@@ -13,9 +15,20 @@ $work = [IO.Path]::GetFullPath($WorkDir)
 if ($work -eq $repo -or $work.StartsWith($repo + '\', [StringComparison]::OrdinalIgnoreCase)) {
     throw 'WorkDir must be outside the repository.'
 }
+if ($NativeToolchain) {
+    $toolRoot = [IO.Path]::GetFullPath($NativeToolchain)
+    $spec = Get-Content -LiteralPath (Join-Path $toolRoot 'env.json') -Raw | ConvertFrom-Json
+    foreach ($name in @('PATH','INCLUDE','LIB','LIBPATH')) {
+        $values = @($spec.$name | ForEach-Object {
+            if ([IO.Path]::IsPathRooted($_)) { $_ } else { Join-Path $toolRoot $_ }
+        })
+        [Environment]::SetEnvironmentVariable($name, ($values -join ';') + ';' + [Environment]::GetEnvironmentVariable($name,'Process'), 'Process')
+    }
+    if (-not $ClangRoot) { throw 'A portable SDK needs -ClangRoot pointing to the bundled LLVM folder.' }
+} else {
 $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
 if (-not (Test-Path -LiteralPath $vswhere)) { throw 'Install Visual Studio C++ Build Tools with Clang and the Windows SDK.' }
-$vs = & $vswhere -latest -products '*' -property installationPath
+$vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
 if (-not $vs) { throw 'Visual Studio C++ Build Tools were not found.' }
 $devcmd = Join-Path $vs 'Common7\Tools\VsDevCmd.bat'
 # Populate only this build process's environment, not the user's global PATH.
@@ -24,8 +37,10 @@ if ($LASTEXITCODE -ne 0) { throw 'Could not initialize the x64 Visual Studio too
 foreach ($line in $environment) {
     if ($line -match '^([^=]+)=(.*)$') { [Environment]::SetEnvironmentVariable($Matches[1], $Matches[2], 'Process') }
 }
-$clang = Join-Path $vs 'VC\Tools\Llvm\x64\bin\clang.exe'
-$clangxx = Join-Path $vs 'VC\Tools\Llvm\x64\bin\clang++.exe'
+}
+if (-not $ClangRoot) { $ClangRoot = Join-Path $vs 'VC\Tools\Llvm\x64' }
+$clang = Join-Path $ClangRoot 'bin\clang.exe'
+$clangxx = Join-Path $ClangRoot 'bin\clang++.exe'
 if (-not (Test-Path -LiteralPath $clangxx)) { throw "Missing Visual Studio Clang: $clangxx" }
 foreach ($tool in @('python', 'ninja')) {
     if (-not (Get-Command $tool -ErrorAction SilentlyContinue)) { throw "Missing $tool on PATH." }

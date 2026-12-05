@@ -5,65 +5,695 @@
   "repo": "bangmcpe3321/Inksplash3-recomp",
   "inputs": [
     {
-      "id": "game", "role": "game",
+      "id": "game",
+      "role": "game",
       "label": "Your game (.nup, or .xci/.nsp with keys)",
-      "help": "Splatoon 3 v12.0.0; a merged folder containing exefs and romfs is also accepted. First setup compiles locally and needs Visual Studio C++ tools with Clang.",
+      "help": "Splatoon 3 v12.0.0; a merged exefs/romfs folder also works. Setup imports your own copy and uses the bundled native program; no C++ toolchain is needed.",
       "formats": [
-        {"type": "file", "extensions": ["nup"]},
-        {"type": "file", "extensions": ["xci", "nsp"], "requires": ["prod", "title", "update"]},
-        {"type": "folder"}
+        {
+          "type": "file",
+          "extensions": [
+            "nup"
+          ]
+        },
+        {
+          "type": "file",
+          "extensions": [
+            "xci",
+            "nsp"
+          ],
+          "requires": [
+            "prod",
+            "title",
+            "update"
+          ]
+        },
+        {
+          "type": "folder"
+        }
       ],
-      "check": {"ids": ["0100C2500FC20000", "0100C2500FC20800"]}
+      "check": {
+        "ids": [
+          "0100C2500FC20000",
+          "0100C2500FC20800"
+        ]
+      }
     },
     {
-      "id": "update", "role": "update", "label": "Full v12.0.0 update (.nsp)",
-      "formats": [{"type": "file", "extensions": ["nsp"], "requires": ["prod", "title"]}]
+      "id": "update",
+      "role": "update",
+      "label": "Full v12.0.0 update (.nsp)",
+      "formats": [
+        {
+          "type": "file",
+          "extensions": [
+            "nsp"
+          ],
+          "requires": [
+            "prod",
+            "title"
+          ]
+        }
+      ]
     },
-    {"id": "dlc1", "role": "dlc", "optional": true, "label": "Battle Boosting Bonuses (.nsp, optional)",
-     "formats": [{"type": "file", "extensions": ["nsp"], "requires": ["prod", "title"]}]},
-    {"id": "dlc2", "role": "dlc", "optional": true, "label": "Inkopolis (.nsp, optional)",
-     "formats": [{"type": "file", "extensions": ["nsp"], "requires": ["prod", "title"]}]},
-    {"id": "dlc3", "role": "dlc", "optional": true, "label": "Side Order (.nsp, optional)",
-     "formats": [{"type": "file", "extensions": ["nsp"], "requires": ["prod", "title"]}]},
-    {"id": "prod", "role": "key", "label": "Your Switch's prod.keys",
-     "formats": [{"type": "file", "extensions": ["keys"]}]},
-    {"id": "title", "role": "key", "label": "Your Switch's title.keys",
-     "formats": [{"type": "file", "extensions": ["keys"]}]}
+    {
+      "id": "dlc1",
+      "role": "dlc",
+      "optional": true,
+      "label": "Battle Boosting Bonuses (.nsp, optional)",
+      "formats": [
+        {
+          "type": "file",
+          "extensions": [
+            "nsp"
+          ],
+          "requires": [
+            "prod",
+            "title"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "dlc2",
+      "role": "dlc",
+      "optional": true,
+      "label": "Inkopolis (.nsp, optional)",
+      "formats": [
+        {
+          "type": "file",
+          "extensions": [
+            "nsp"
+          ],
+          "requires": [
+            "prod",
+            "title"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "dlc3",
+      "role": "dlc",
+      "optional": true,
+      "label": "Side Order (.nsp, optional)",
+      "formats": [
+        {
+          "type": "file",
+          "extensions": [
+            "nsp"
+          ],
+          "requires": [
+            "prod",
+            "title"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "prod",
+      "role": "key",
+      "label": "Your Switch's prod.keys",
+      "formats": [
+        {
+          "type": "file",
+          "extensions": [
+            "keys"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "title",
+      "role": "key",
+      "label": "Your Switch's title.keys",
+      "formats": [
+        {
+          "type": "file",
+          "extensions": [
+            "keys"
+          ]
+        }
+      ]
+    }
   ],
-  "start": {"program": ["Inksplash3.exe"], "args": ["--data={data}"]},
+  "start": {
+    "program": [
+      "Inksplash3.exe"
+    ],
+    "args": [
+      "--data={data}"
+    ]
+  },
   "prepare": {
-    "program": ["Inksplash3.exe"],
-    "args": ["--prepare", "--data={data}", "--game={input:game}", "--update={input:update}",
-             "--prod-keys={input:prod}", "--title-keys={input:title}",
-             "--dlc1={input:dlc1}", "--dlc2={input:dlc2}", "--dlc3={input:dlc3}"],
+    "program": [
+      "Inksplash3.exe"
+    ],
+    "args": [
+      "--prepare",
+      "--data={data}",
+      "--game={input:game}",
+      "--update={input:update}",
+      "--prod-keys={input:prod}",
+      "--title-keys={input:title}",
+      "--dlc1={input:dlc1}",
+      "--dlc2={input:dlc2}",
+      "--dlc3={input:dlc3}"
+    ],
     "label": "Import and compile your copy (first build can take hours)",
     "keeps_copy": true,
-    "done": ["{data}/prepared.json", "{data}/cache/build/build-vk/inksplash3.exe",
-             "{data}/cache/build/img/main.bin", "{data}/cache/build/img/main.json",
-             "{data}/cache/build/img/sdk.bin", "{data}/cache/build/img/sdk.json",
-             "{data}/game/romfs/Pack/Params.pack.zs"]
+    "done": [
+      "{data}/prepared.json",
+      "{data}/cache/build/build-vk/inksplash3.exe",
+      "{data}/cache/build/img/main.bin",
+      "{data}/cache/build/img/main.json",
+      "{data}/cache/build/img/sdk.bin",
+      "{data}/cache/build/img/sdk.json",
+      "{data}/game/romfs/Pack/Params.pack.zs"
+    ]
   },
-  "config": [{"id": "graphics", "format": "ini", "file": [{"path": "{data}/recomp_settings.ini"}],
-              "new": {"TOTK_DYNRES": "0"}}],
-  "settings": [
-    {"id": "resolution", "label": "Render resolution", "in": "graphics", "group": "Video",
-     "choices": [{"label": "Native", "set": {"TOTK_RES_SCALE": "1"}},
-                 {"label": "150%", "set": {"TOTK_RES_SCALE": "1.5"}},
-                 {"label": "200%", "set": {"TOTK_RES_SCALE": "2"}}],
-     "defaults": {"TOTK_RES_SCALE": "1"}},
-    {"id": "dynamic_resolution", "label": "Dynamic resolution", "in": "graphics", "group": "Video",
-     "help": "Controls the runtime's extra resolution scaling; the game's own timing can also affect resolution.",
-     "choices": [{"label": "Off", "set": {"TOTK_DYNRES": "0"}},
-                 {"label": "On", "set": {"TOTK_DYNRES": "1"}}], "defaults": {"TOTK_DYNRES": "0"}}
+  "config": [
+    {
+      "id": "graphics",
+      "format": "ini",
+      "file": [
+        {
+          "path": "{data}/recomp_settings.ini"
+        }
+      ],
+      "new": {
+        "TOTK_DYNRES": "0"
+      }
+    },
+    {
+      "id": "controls",
+      "format": "ini",
+      "file": [
+        {
+          "path": "{data}/controls.ini"
+        }
+      ]
+    }
   ],
-  "saves": ["{data}/userdata/save", "{data}/recomp_settings.ini"],
+  "settings": [
+    {
+      "id": "resolution",
+      "label": "Render resolution",
+      "in": "graphics",
+      "group": "Video",
+      "choices": [
+        {
+          "label": "Native",
+          "set": {
+            "TOTK_RES_SCALE": "1"
+          }
+        },
+        {
+          "label": "150%",
+          "set": {
+            "TOTK_RES_SCALE": "1.5"
+          }
+        },
+        {
+          "label": "200%",
+          "set": {
+            "TOTK_RES_SCALE": "2"
+          }
+        }
+      ],
+      "defaults": {
+        "TOTK_RES_SCALE": "1"
+      }
+    },
+    {
+      "id": "dynamic_resolution",
+      "label": "Dynamic resolution",
+      "in": "graphics",
+      "group": "Video",
+      "help": "Off suppresses type-0 GPU timing feedback so CPU shader translation does not drive the game's resolution scaler. On adapts resolution toward the selected frame rate. Coverage queries remain enabled.",
+      "choices": [
+        {
+          "label": "Off",
+          "set": {
+            "TOTK_DYNRES": "0"
+          }
+        },
+        {
+          "label": "On",
+          "set": {
+            "TOTK_DYNRES": "1"
+          }
+        }
+      ],
+      "defaults": {
+        "TOTK_DYNRES": "0"
+      }
+    },
+    {
+      "id": "window_mode",
+      "label": "Window mode",
+      "in": "graphics",
+      "group": "Video",
+      "choices": [
+        {
+          "label": "Follow launcher",
+          "set": {
+            "TOTK_FULLSCREEN": "auto"
+          }
+        },
+        {
+          "label": "Windowed",
+          "set": {
+            "TOTK_FULLSCREEN": "0"
+          }
+        },
+        {
+          "label": "Fullscreen",
+          "set": {
+            "TOTK_FULLSCREEN": "1"
+          }
+        }
+      ],
+      "defaults": {
+        "TOTK_FULLSCREEN": "auto"
+      }
+    },
+    {
+      "id": "gyro",
+      "label": "Controller gyro",
+      "in": "graphics",
+      "group": "Controls",
+      "choices": [
+        {
+          "label": "On",
+          "set": {
+            "TOTK_GYRO": "1"
+          }
+        },
+        {
+          "label": "Off",
+          "set": {
+            "TOTK_GYRO": "0"
+          }
+        }
+      ],
+      "defaults": {
+        "TOTK_GYRO": "1"
+      }
+    },
+    {
+      "id": "background_input",
+      "label": "Background controller input",
+      "in": "graphics",
+      "group": "Controls",
+      "choices": [
+        {
+          "label": "Off",
+          "set": {
+            "TOTK_BACKGROUND_INPUT": "0"
+          }
+        },
+        {
+          "label": "On",
+          "set": {
+            "TOTK_BACKGROUND_INPUT": "1"
+          }
+        }
+      ],
+      "defaults": {
+        "TOTK_BACKGROUND_INPUT": "0"
+      }
+    },
+    {
+      "id": "mouse_sensitivity",
+      "label": "Mouse sensitivity",
+      "in": "graphics",
+      "group": "Controls",
+      "slider": {
+        "key": "TOTK_MOUSE_SENS",
+        "min": 0.1,
+        "max": 10,
+        "step": 0.1,
+        "format": "%.1f"
+      },
+      "defaults": {
+        "TOTK_MOUSE_SENS": "2"
+      }
+    },
+    {
+      "id": "frame_cap",
+      "label": "Frame cap",
+      "in": "graphics",
+      "group": "Video",
+      "choices": [
+        {
+          "label": "Game rate",
+          "set": {
+            "TOTK_FPS": "0"
+          }
+        },
+        {
+          "label": "60 (experimental)",
+          "set": {
+            "TOTK_FPS": "60"
+          }
+        },
+        {
+          "label": "90 (experimental)",
+          "set": {
+            "TOTK_FPS": "90"
+          }
+        },
+        {
+          "label": "120 (experimental)",
+          "set": {
+            "TOTK_FPS": "120"
+          }
+        }
+      ],
+      "defaults": {
+        "TOTK_FPS": "0"
+      },
+      "help": "Higher caps are experimental and may change timing; they do not guarantee game logic runs faster."
+    },
+    {
+      "id": "window_upscale",
+      "label": "Window upscaler",
+      "in": "graphics",
+      "group": "Video",
+      "choices": [
+        {
+          "label": "Bilinear",
+          "set": {
+            "TOTK_UPSCALE": ""
+          }
+        },
+        {
+          "label": "FSR 1",
+          "set": {
+            "TOTK_UPSCALE": "fsr"
+          }
+        }
+      ],
+      "defaults": {
+        "TOTK_UPSCALE": ""
+      }
+    },
+    {
+      "id": "sharpen",
+      "label": "Sharpening",
+      "in": "graphics",
+      "group": "Video",
+      "choices": [
+        {
+          "label": "Off",
+          "set": {
+            "TOTK_SHARPEN": ""
+          }
+        },
+        {
+          "label": "Low",
+          "set": {
+            "TOTK_SHARPEN": "1"
+          }
+        },
+        {
+          "label": "Medium",
+          "set": {
+            "TOTK_SHARPEN": "0.5"
+          }
+        },
+        {
+          "label": "High",
+          "set": {
+            "TOTK_SHARPEN": "0.2"
+          }
+        }
+      ],
+      "defaults": {
+        "TOTK_SHARPEN": ""
+      }
+    },
+    {
+      "id": "keyboard",
+      "label": "Keyboard and mouse",
+      "in": "controls",
+      "group": "Controls",
+      "bindings": {
+        "separator": "|",
+        "max": 2,
+        "actions": [
+          {
+            "label": "Forward",
+            "key": "key.forward"
+          },
+          {
+            "label": "Back",
+            "key": "key.back"
+          },
+          {
+            "label": "Left",
+            "key": "key.left"
+          },
+          {
+            "label": "Right",
+            "key": "key.right"
+          },
+          {
+            "label": "Fire",
+            "key": "key.fire"
+          },
+          {
+            "label": "Swim",
+            "key": "key.swim"
+          },
+          {
+            "label": "Jump",
+            "key": "key.jump"
+          },
+          {
+            "label": "Bomb",
+            "key": "key.bomb"
+          },
+          {
+            "label": "Confirm",
+            "key": "key.confirm"
+          },
+          {
+            "label": "Camera Reset",
+            "key": "key.camera_reset"
+          },
+          {
+            "label": "Menu",
+            "key": "key.menu"
+          },
+          {
+            "label": "Map",
+            "key": "key.map"
+          },
+          {
+            "label": "Special",
+            "key": "key.special"
+          },
+          {
+            "label": "Sub",
+            "key": "key.sub"
+          },
+          {
+            "label": "Camera Left",
+            "key": "key.camera_left"
+          },
+          {
+            "label": "Camera Right",
+            "key": "key.camera_right"
+          },
+          {
+            "label": "Camera Up",
+            "key": "key.camera_up"
+          },
+          {
+            "label": "Camera Down",
+            "key": "key.camera_down"
+          }
+        ]
+      },
+      "defaults": {
+        "key.forward": "W",
+        "key.back": "S",
+        "key.left": "A",
+        "key.right": "D",
+        "key.fire": "Mouse Left",
+        "key.swim": "Mouse Right|Shift",
+        "key.jump": "Space",
+        "key.bomb": "F",
+        "key.confirm": "E|Return",
+        "key.camera_reset": "Y",
+        "key.menu": "Escape",
+        "key.map": "M",
+        "key.special": "G",
+        "key.sub": "Q",
+        "key.camera_left": "J",
+        "key.camera_right": "L",
+        "key.camera_up": "I",
+        "key.camera_down": "K"
+      }
+    },
+    {
+      "id": "gamepad",
+      "label": "Gamepad button mapping",
+      "in": "controls",
+      "group": "Controls",
+      "bindings": {
+        "separator": "|",
+        "max": 1,
+        "actions": [
+          {
+            "label": "Switch A",
+            "key": "pad.a",
+            "pad": true
+          },
+          {
+            "label": "Switch B",
+            "key": "pad.b",
+            "pad": true
+          },
+          {
+            "label": "Switch X",
+            "key": "pad.x",
+            "pad": true
+          },
+          {
+            "label": "Switch Y",
+            "key": "pad.y",
+            "pad": true
+          },
+          {
+            "label": "Switch LS",
+            "key": "pad.ls",
+            "pad": true
+          },
+          {
+            "label": "Switch RS",
+            "key": "pad.rs",
+            "pad": true
+          },
+          {
+            "label": "Switch L",
+            "key": "pad.l",
+            "pad": true
+          },
+          {
+            "label": "Switch R",
+            "key": "pad.r",
+            "pad": true
+          },
+          {
+            "label": "Switch ZL",
+            "key": "pad.zl",
+            "pad": true
+          },
+          {
+            "label": "Switch ZR",
+            "key": "pad.zr",
+            "pad": true
+          },
+          {
+            "label": "Switch PLUS",
+            "key": "pad.plus",
+            "pad": true
+          },
+          {
+            "label": "Switch MINUS",
+            "key": "pad.minus",
+            "pad": true
+          },
+          {
+            "label": "Switch LEFT",
+            "key": "pad.left",
+            "pad": true
+          },
+          {
+            "label": "Switch UP",
+            "key": "pad.up",
+            "pad": true
+          },
+          {
+            "label": "Switch RIGHT",
+            "key": "pad.right",
+            "pad": true
+          },
+          {
+            "label": "Switch DOWN",
+            "key": "pad.down",
+            "pad": true
+          }
+        ]
+      },
+      "defaults": {
+        "pad.a": "B",
+        "pad.b": "A",
+        "pad.x": "Y",
+        "pad.y": "X",
+        "pad.ls": "Left Stick",
+        "pad.rs": "Right Stick",
+        "pad.l": "LB",
+        "pad.r": "RB",
+        "pad.zl": "LT",
+        "pad.zr": "RT",
+        "pad.plus": "Start",
+        "pad.minus": "Back",
+        "pad.left": "Left",
+        "pad.up": "Up",
+        "pad.right": "Right",
+        "pad.down": "Down"
+      }
+    }
+  ],
+  "saves": [
+    "{data}/userdata/save",
+    "{data}/recomp_settings.ini",
+    "{data}/controls.ini"
+  ],
   "folders": {
-    "game": [{"path": "{data}/game"}],
-    "logs": [{"path": "{data}/logs"}],
-    "cache": [{"path": "{data}/cache"}],
-    "saves": [{"path": "{data}/userdata/save"}]
+    "game": [
+      {
+        "path": "{data}/game"
+      }
+    ],
+    "logs": [
+      {
+        "path": "{data}/logs"
+      }
+    ],
+    "cache": [
+      {
+        "path": "{data}/cache"
+      }
+    ],
+    "saves": [
+      {
+        "path": "{data}/userdata/save"
+      }
+    ]
   },
-  "actions": [{"id": "logs", "label": "Open Logs", "open": "logs"},
-              {"id": "saves", "label": "Open Saves", "open": "saves"}],
-  "system": {"windows": {"version": "10", "graphics": {"vulkan": "1.3"}}}
+  "actions": [
+    {
+      "id": "logs",
+      "label": "Open Logs",
+      "open": "logs"
+    },
+    {
+      "id": "saves",
+      "label": "Open Saves",
+      "open": "saves"
+    }
+  ],
+  "system": {
+    "windows": {
+      "version": "10",
+      "graphics": {
+        "vulkan": "1.3"
+      }
+    }
+  }
 }

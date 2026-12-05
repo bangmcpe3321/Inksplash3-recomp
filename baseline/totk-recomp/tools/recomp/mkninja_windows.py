@@ -93,6 +93,10 @@ def main():
     system_libs = ['-lkernel32', '-luser32', '-lgdi32', '-lole32', '-luuid',
                    '-lmfplat', '-lmfuuid']
     rt_cpp = sorted(rt.glob('*.cpp'))
+    achievements = rt.parent / 'third_party' / 'rl-achievements' / 'sdk'
+    ach_c = ([achievements / 'src/rl_achievements.c',achievements / 'third_party/cjson/cJSON.c'] +
+             sorted((achievements / 'third_party/rcheevos/src/runtime').glob('*.c')) +
+             sorted((achievements / 'third_party/rcheevos/src/util').glob('*.c'))) if achievements.is_dir() else []
     nvn_c = sorted((rt / 'nvn').glob('*.c'))
     renderer = []
     if not args.null:
@@ -102,6 +106,8 @@ def main():
     common = '-march=x86-64-v3 -fms-runtime-lib=dll -Wno-everything -DWIN32_LEAN_AND_MEAN -DNOMINMAX -D_CRT_SECURE_NO_WARNINGS'
     cpp = f'-std=c++20 -O2 -fno-exceptions {common} -I{quote(rt)}'
     c = f'-std=gnu17 -O2 {common} -I{quote(rt / "nvn")} -I{quote(rt / "nvn" / "shim")}'
+    achflags = c + ' -DRC_DISABLE_LUA ' + ' '.join('-I'+quote(achievements / p) for p in
+        ('include','third_party/rcheevos/include','third_party/rcheevos/src','third_party/cjson'))
     # Clang 22's SLP/AVX2 RegisterCoalescer crashes on some lifted functions.
     # Keep runtime vectorization; disable only that pass for generated code.
     genflags = cpp.replace(' -O2 ', f' {args.gen_opt} ') + ' -fno-slp-vectorize'
@@ -117,6 +123,7 @@ def main():
         # between backends. The build wrapper locks this work directory.
         f.write(f'builddir = {literal(cache.as_posix())}\n')
         f.write(f'cxx = {quote(cxx)}\ncc = {quote(cc)}\ncppflags = {cpp}\ncflags = {c}\nvkflags = {vkflags}\ngenflags = {genflags}\n')
+        f.write(f'achflags = {achflags}\nrule ach\n  command = $cc $achflags -MMD -MF $out.d -c $in -o $out\n  depfile = $out.d\n  deps = gcc\n  description = ACH $out\n')
         f.write(f'pool generated\n  depth = {args.gen_pool}\n')
         for rule, compiler, flags in (('cpp', '$cxx', '$cppflags'), ('c', '$cc', '$cflags'),
                                      ('vk', '$cc', '$vkflags'), ('gen', '$cxx', '$genflags')):
@@ -134,6 +141,8 @@ def main():
             edge(source, obj / module / (source.stem + '.obj'), 'gen', gen_objects)
         for source in rt_cpp:
             edge(source, out / 'rt' / (source.stem + '.obj'), 'cpp', objects)
+        for source in ach_c:
+            edge(source,out / 'achievements' / source.relative_to(achievements).with_suffix('.obj'),'ach',objects)
         for source in nvn_c:
             edge(source, out / 'nvn' / (source.stem + '.obj'), 'c', objects)
         for source in renderer:

@@ -4,6 +4,9 @@
 // Linux: the same blocks rendered with stb_truetype (runtime/linux/stb_truetype.h, public domain) from a TrueType font file:
 // $TOTK_FONT, <exe dir>/data/fonts/DejaVuSans-Bold.ttf, then the usual system font directories; no font = no on-screen text.
 #include "rt.h"
+#include "portable_data.h"
+#include "flat_settings.h"
+#include <fstream>
 #ifdef _WIN32
 #include <windows.h>
 #endif
@@ -228,6 +231,7 @@ static const std::vector<MenuItem>& menu_items() {
     return v;
 }
 static std::string settings_path() {
+    std::string portable=portable_data_root(rt_exe_dir());if(!portable.empty())return portable+"/recomp_settings.ini";
     if (const char* f = getenv("TOTK_SETTINGS_FILE")) return f;
     const char* u = getenv("TOTK_USERDATA");
 #ifdef _WIN32
@@ -250,6 +254,15 @@ static void env_put(const char* k, const std::string& v) {
 static std::string g_launch_val[8];   // each item's value this run started with
 static int g_chosen[8];               // option picked in the menu (-1: a value the menu does not list)
 static std::atomic<int> g_menu_open{0}, g_menu_row{0}, g_menu_gen{1};
+static bool g_quit_confirm;
+static void request_game_quit() {
+#ifdef _WIN32
+    HWND window=GetForegroundWindow();DWORD pid=0;
+    if(window&&GetWindowThreadProcessId(window,&pid)&&pid==GetCurrentProcessId())PostMessageW(window,WM_CLOSE,0,0);
+#else
+    exit(0); // Same process exit used by the SDL window-close path.
+#endif
+}
 static int opt_index(const MenuItem& it, const std::string& v) {
     for (size_t i = 0; i < it.opts.size(); i++) if (v == it.opts[i].val) return (int)i;
     return -1;
@@ -287,11 +300,13 @@ static void settings_save() {
     std::string p = settings_path();
     const char* off = getenv("TOTK_SETTINGS");
     if (off && off[0] == '0') { printf("[settings] not saved (TOTK_SETTINGS=0)\n"); return; }   // (test runs leave the player's file alone)
+    std::ifstream before(p);std::string original((std::istreambuf_iterator<char>(before)),{});before.close();
+    std::unordered_map<std::string,std::string> values;
+    for(size_t i=0;i<items.size()&&i<8;i++)values[items[i].key]=g_chosen[i]>=0?items[i].opts[g_chosen[i]].val:g_launch_val[i];
+    std::string merged=merge_flat_settings(original,values);
     FILE* f = fopen(p.c_str(), "w");
     if (!f) { printf("[settings] can't write %s\n", p.c_str()); return; }
-    fprintf(f, "# TotK recomp graphics settings (in game: L3 + R3 or F10). Read when the game starts.\n");
-    for (size_t i = 0; i < items.size() && i < 8; i++)
-        fprintf(f, "%s=%s\n", items[i].key, g_chosen[i] >= 0 ? items[i].opts[g_chosen[i]].val : g_launch_val[i].c_str());
+    fwrite(merged.data(),1,merged.size(),f);
     fclose(f);
     printf("[settings] saved %s\n", p.c_str());
 }
@@ -311,12 +326,15 @@ extern "C" bool osd_menu_input(uint64_t b, bool key) {
         return toggle;
     }
     const auto& items = menu_items();
-    int n = (int)(items.size() < 8 ? items.size() : 8), row = g_menu_row.load();
-    if (toggle || (pr & B)) { g_menu_open = 0; g_menu_gen++; return true; }
+    int n = (int)(items.size() < 8 ? items.size() : 8)+1, row = g_menu_row.load();
+    if (toggle || (pr & B)) { g_quit_confirm=false;g_menu_open = 0; g_menu_gen++; return true; }
+    if(pr & (Up|Down))g_quit_confirm=false;
     if (pr & Up) row = (row + n - 1) % n;
     if (pr & Down) row = (row + 1) % n;
     int d = (pr & (Right | A)) ? 1 : (pr & Left) ? -1 : 0;
-    if (d) {
+    if(row==n-1) {
+        if(pr&A){if(g_quit_confirm)request_game_quit();else g_quit_confirm=true;}
+    } else if (d) {
         int m = (int)items[row].opts.size(), c = g_chosen[row];
         g_chosen[row] = c < 0 ? (d > 0 ? 0 : m - 1) : (c + d + m) % m;
         settings_save();
@@ -345,8 +363,11 @@ extern "C" const uint32_t* osd_menu(int target_h, int* w, int* h) {
             add(std::string(i == row ? "> " : "   ") + it.label + ":   < " + v + " >" + (changed ? "   *" : ""),
                 i == row ? RGB(255, 215, 90) : RGB(235, 235, 235));
         }
+        add(std::string(row==n?"> ":"   ")+(g_quit_confirm?"Quit game? Press select again to confirm":"Quit game"),row==n?RGB(255,215,90):RGB(235,235,235));
         add(restart ? "* applies the next time you start the game (saved)" : "Saved for the next start of the game", RGB(170, 170, 170));
-        add("D-pad: choose / change    A: change    B: close", RGB(170, 170, 170));
+        const char* pad=getenv("TOTK_PAD_PROMPTS");
+        add(pad&&!strcmp(pad,"playstation")?"D-pad: navigate    Circle: select    Cross: close":
+            pad&&!strcmp(pad,"xbox")?"D-pad: navigate    B: select    A: close":"D-pad: choose / change    A: select    B: close", RGB(170, 170, 170));
         int W = 0, H = 0;
         for (auto& l : lines) { W = l.w > W ? l.w : W; H += l.h; }
         g_menu.px.assign((size_t)W * H, 0xff000000u | (12u << 16) | (14u << 8) | 16u);

@@ -1102,9 +1102,9 @@ VkDescriptorSet vk_alloc_set(VkDescriptorSetLayout layout) {
             VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 32768}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4096},
                                             {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 32768},
                                             {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1024}, {VK_DESCRIPTOR_TYPE_SAMPLER, 1024},
-                                            {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 32768}};
+                                            {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 32768}, {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 8192}};
             VkDescriptorPoolCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 8192,
-                                             .poolSizeCount = 6, .pPoolSizes = sizes};
+                                             .poolSizeCount = 7, .pPoolSizes = sizes};
             VK_CHECK(vkCreateDescriptorPool(g_vk.dev, &ci, NULL, &s->pools[s->npools++]));
         }
         VkDescriptorSetAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
@@ -3464,6 +3464,7 @@ static PcComp *pc_comps;
 static int pc_ncomps;
 static _Atomic int pc_next_comp, pc_comps_done;
 static void pc_comp_build(const PcComp *r);   // (compute section)
+static int pc_compute_failure_count(void);
 
 static pthread_mutex_t pc_mu = PTHREAD_MUTEX_INITIALIZER;
 #define PC_CTAB 16384
@@ -3480,6 +3481,8 @@ static int pc_nprogs, pc_npipes;
 static _Atomic int pc_next_prog, pc_progs_done, pc_next_pipe, pc_pipes_done, pc_running;
 static int pc_nthreads;
 static uint64_t pc_t0;
+static bool pc_prepare_only;
+static _Atomic bool pc_prepare_stop;
 
 static bool pc_on(void) {
     static int on = -1;
@@ -3708,12 +3711,15 @@ static uint8_t *pc_load_code_c1(uint64_t hash, uint64_t size, uint64_t *csize) {
 // TOTK_PRECOMPILE_ARCHIVE=0: off.
 static uint8_t *pa_file;
 static uint32_t pa_nblobs, pa_nprogs;
-static const uint32_t *pa_blob;   // pa_nblobs x {offset, size}
+static const uint32_t *pa_blob;   // v1: offset,size; v2 also constants, stage and local xyz
+static uint32_t pa_blob_stride = 2;
 static const uint8_t *pa_prog;    // pa_nprogs x {u32 vs, u32 fs, u8 attr_kind[32], u32 model}
 static const uint8_t *pa_code;
 static uint64_t *pa_known;        // sorted content keys of the recorded programs (built in full by the program phase)
 static int pa_nknown;
 static _Atomic int pa_next, pa_done, pa_compiled, pa_cached, pa_recorded, pa_failed;
+static _Atomic int pa_deferred;
+static uint64_t pa_code_limit = 64u << 10;
 static _Atomic uint64_t pa_translate_ns, pa_spirv_ns;
 static uint64_t pa_t0;
 static bool pa_full;   // TOTK_PRECOMPILE_ARCHIVE=full: complete programs (modules + GPL libraries), not just SPIR-V
@@ -3725,6 +3731,8 @@ static int pa_cmp_u64(const void *a, const void *b) {
     return x < y ? -1 : x > y;
 }
 static void pa_load(void) {
+    const char *limit = getenv("INKSPLASH_SHADER_MAX_CODE_KB");
+    if (limit) pa_code_limit = strtoull(limit, NULL, 10) << 10; // 0: explicit exhaustive developer pass
     const char *e = getenv("TOTK_PRECOMPILE_ARCHIVE");
     if (e && !strcmp(e, "0")) return;
     pa_full = e && !strcmp(e, "full");
@@ -3742,25 +3750,39 @@ static void pa_load(void) {
     uint8_t *d = n > 16 ? malloc((size_t)n) : NULL;
     bool ok = d && fread(d, 1, (size_t)n, f) == (size_t)n;
     fclose(f);
-    uint32_t h[4];
+    uint32_t h[4] = {0};
     if (ok) memcpy(h, d, 16);
-    ok = ok && h[0] == 0x50534b54u && h[1] == 1;   // 'TKSP' v1
-    uint64_t o = 16 + (uint64_t)h[2] * 8 + (uint64_t)h[3] * PA_PROG;
+    ok = ok && h[0] == 0x50534b54u && (h[1] == 1 || h[1] == 2);
+    uint32_t stride = ok && h[1] == 2 ? 8 : 2;
+    uint64_t o = ok ? 16 + (uint64_t)h[2] * stride * 4 + (uint64_t)h[3] * PA_PROG : UINT64_MAX;
     uint32_t nm = 0;
     if (ok && o + 4 <= (uint64_t)n) { memcpy(&nm, d + o, 4); o += 4 + (uint64_t)nm * 64; }
-    ok = ok && o <= (uint64_t)n;
+    ok = ok && o <= (uint64_t)n && h[2] > 0 && h[3] > 0;
     for (uint32_t i = 0; ok && i < h[2]; i++) {   // every blob inside the file
         uint32_t bo, bs;
-        memcpy(&bo, d + 16 + i * 8, 4);
-        memcpy(&bs, d + 16 + i * 8 + 4, 4);
-        ok = bs >= 0x80 && o + bo + bs <= (uint64_t)n;
+        const uint32_t *meta = (const uint32_t *)(d + 16 + (size_t)i * stride * 4);
+        bo = meta[0]; bs = meta[1];
+        ok = bs >= (stride == 8 && meta[4] == 5 ? 4u : 0x80u) && o + bo + bs <= (uint64_t)n;
+        if (ok && stride == 8) ok = meta[2] <= bs && meta[3] <= bs - meta[2] &&
+            (meta[4] == 0 || meta[4] == 4 || meta[4] == 5);
+    }
+    for (uint32_t i = 0; ok && i < h[3]; ++i) {
+        const uint8_t *record = d + 16 + (uint64_t)h[2] * stride * 4 + (uint64_t)i * PA_PROG;
+        uint32_t vertex, fragment; memcpy(&vertex, record, 4); memcpy(&fragment, record+4, 4);
+        ok = vertex < h[2] && (fragment < h[2] || (stride == 8 && fragment == UINT32_MAX));
+        if (ok && stride == 8) {
+            const uint32_t *v = (const uint32_t *)(d + 16 + (size_t)vertex * stride * 4);
+            ok = fragment == UINT32_MAX ? v[4] == 5 :
+                v[4] == 0 && ((const uint32_t *)(d + 16 + (size_t)fragment * stride * 4))[4] == 4;
+        }
     }
     if (!ok) { free(d); LOG("[precompile] cache/archive_shaders.bin: bad file, archive precompile off\n"); return; }
     pa_file = d;
     pa_nblobs = h[2];
     pa_nprogs = h[3];
+    pa_blob_stride = stride;
     pa_blob = (const uint32_t *)(d + 16);
-    pa_prog = d + 16 + (size_t)pa_nblobs * 8;
+    pa_prog = d + 16 + (size_t)pa_nblobs * stride * 4;
     pa_code = d + o;
     pa_known = malloc(sizeof *pa_known * (pc_nprogs + 1));
     for (int i = 0; i < pc_nprogs; i++) pa_known[pa_nknown++] = pc_progs[i].p.ckey;
@@ -3795,7 +3817,7 @@ static uint64_t *pa_wnew;     // warmed this session, in completion order
 static uint32_t pa_nwnew, pa_capwnew, pa_ncommitted;
 static pthread_mutex_t pa_wlock = PTHREAD_MUTEX_INITIALIZER;
 enum { PA_WARM_STAMP = 32 };
-#define PA_WARM_EPOCH "warm epoch 4"   // (2: 2026-10-19, drops the stale shader generations from the pipeline cache once;
+#define PA_WARM_EPOCH "warm epoch 5"   // (5: S3 archive constants and verified stage metadata;
                                        // 3: 2026-10-20, translate.c builtin bit casts change nearly every program's GLSL;
                                        // 4: 2026-10-20, one precise pf_, fmin/fmax/saturate as selects, integer attributes)
 static void pa_warm_stamp(char *s) {
@@ -3902,21 +3924,41 @@ void vk_archive_warm_commit(uint32_t n) {
     pthread_mutex_unlock(&pa_wlock);
 }
 
+static bool pa_compute_job(const uint32_t *meta);
 static void pa_job(int i) {
     const uint8_t *r = pa_prog + (size_t)i * PA_PROG;
     uint32_t ix[2];
     memcpy(ix, r, 8);
+    if (pa_blob_stride == 8 && ix[0] < pa_nblobs && ix[1] == UINT32_MAX) {
+        const uint32_t *meta = pa_blob + (size_t)ix[0] * pa_blob_stride;
+        if (meta[4] != 5) { atomic_fetch_add(&pa_failed, 1); return; }
+        uint64_t bytes = meta[2] ? meta[2] : meta[1];
+        if (pa_code_limit && bytes > pa_code_limit) { atomic_fetch_add(&pa_deferred, 1); return; }
+        if (pa_compute_job(meta)) atomic_fetch_add(&pa_compiled, 1);
+        else atomic_fetch_add(&pa_failed, 1);
+        return;
+    }
     if (ix[0] >= pa_nblobs || ix[1] >= pa_nblobs) { atomic_fetch_add(&pa_failed, 1); return; }
+    for (int stage = 0; stage < 2; ++stage) {
+        const uint32_t *meta = pa_blob + (size_t)ix[stage] * pa_blob_stride;
+        uint64_t bytes = pa_blob_stride == 8 && meta[2] ? meta[2] : meta[1];
+        if (pa_code_limit && bytes > pa_code_limit) {
+            atomic_fetch_add(&pa_deferred, 1);
+            return; // keep on-demand behavior; never replace or omit a gameplay draw
+        }
+    }
     ShaderKey vkey = {0}, fkey = {0};   // as draw_() builds them
     memcpy(vkey.attr_kind, r + 8, 32);
     vkey.glsl = fkey.glsl = 1;
     vkey.flip_y = fkey.flip_y = nvn_window_origin() == 0;
     vkey.depth_minus_one = nvn_depth_mode() == 0;
     const uint8_t *code[2];
-    uint64_t cmax[2], chash[2];
+    uint64_t cmax[2], csize[2] = {0}, chash[2];
     for (int s = 0; s < 2; s++) {
-        code[s] = pa_code + pa_blob[ix[s] * 2];
-        cmax[s] = pa_blob[ix[s] * 2 + 1];
+        const uint32_t *meta = pa_blob + (size_t)ix[s] * pa_blob_stride;
+        code[s] = pa_code + meta[0];
+        cmax[s] = pa_blob_stride == 8 && meta[2] ? meta[2] : meta[1];
+        csize[s] = pa_blob_stride == 8 && meta[2] ? (meta[3] < 0x10000 ? meta[3] : 0x10000) : 0;
         chash[s] = hash_words(0x6a09e667f3bcc908ull ^ cmax[s], code[s], (size_t)cmax[s]);
     }
     uint64_t ck = pc_ckey(chash, &vkey, &fkey);
@@ -3932,7 +3974,7 @@ static void pa_job(int i) {
         p->fkey = fkey;
         p->ckey = ck;
         p->inline_compile = true;
-        for (int s = 0; s < 2; s++) { p->code[s] = (uint64_t)(uintptr_t)code[s]; p->cmax[s] = cmax[s]; }   // (pa_file stays)
+        for (int s = 0; s < 2; s++) { p->code[s] = (uint64_t)(uintptr_t)code[s]; p->cmax[s] = cmax[s]; p->csize[s] = csize[s]; }
         if (pa_full && pc_claim_prog(ck, p) != p) { free(p); atomic_fetch_add(&pa_recorded, 1); return; }
         uint64_t t0 = SDL_GetTicksNS();
         static int par = -1;
@@ -3947,6 +3989,8 @@ static void pa_job(int i) {
         atomic_fetch_add(&pa_tm_n, 1);
         atomic_fetch_add(&pa_spirv_ns, SDL_GetTicksNS() - t0);
         atomic_fetch_add(atomic_load(&p->state) == 1 ? &pa_compiled : &pa_failed, 1);
+        if (atomic_load(&p->state) != 1)
+            LOG("[precompile] archive program %d (blobs %u/%u): compilation failed\n", i, ix[0], ix[1]);
         if (!pa_full && atomic_load(&p->state) == 1 && p->lib_pre && p->lib_frag) pa_warm_add(ck);
         if (!pa_full) {
             if (p->lib_pre) vkDestroyPipeline(g_vk.dev, p->lib_pre, NULL);
@@ -3967,10 +4011,10 @@ static void pa_job(int i) {
     maxwell_gmem_base = HEAP_BASE;
     maxwell_gmem_size = HEAP_MAX;
     maxwell_gdev_size = gdev_window_size();
-    ShaderInfo *vi = maxwell_translate(code[0], (size_t)cmax[0], STAGE_VERTEX, &vkey), *fi = NULL;
+    ShaderInfo *vi = translate_stage((uint64_t)(uintptr_t)code[0], cmax[0], csize[0], STAGE_VERTEX, &vkey), *fi = NULL;
     if (vi->msl) {
         fkey.vs_out_mask = vi->out_mask;
-        fi = maxwell_translate(code[1], (size_t)cmax[1], STAGE_FRAGMENT, &fkey);
+        fi = translate_stage((uint64_t)(uintptr_t)code[1], cmax[1], csize[1], STAGE_FRAGMENT, &fkey);
     }
     pthread_mutex_unlock(&translate_lock);
     uint64_t t1 = SDL_GetTicksNS();
@@ -4027,6 +4071,7 @@ static void *pc_worker(void *arg) {
     // matters on the Steam Deck's 4 cores, where these workers otherwise compete with the game's threads)
     SetThreadPriority(GetCurrentThread(), -1);
     for (;;) {   // compute programs first (few; each one's first dispatch otherwise holds a frame)
+        if (atomic_load(&pc_prepare_stop)) break;
         pc_yield();
         int i = atomic_fetch_add(&pc_next_comp, 1);
         if (i >= pc_ncomps) break;
@@ -4034,6 +4079,7 @@ static void *pc_worker(void *arg) {
         atomic_fetch_add(&pc_comps_done, 1);
     }
     for (;;) {   // programs: translated + compiled on this thread (translation itself is serialised by translate_lock)
+        if (atomic_load(&pc_prepare_stop)) break;
         pc_yield();
         int i = atomic_fetch_add(&pc_next_prog, 1);
         if (i >= pc_nprogs) break;
@@ -4056,8 +4102,9 @@ static void *pc_worker(void *arg) {
         else free(p);   // (the game got there first; its program serves the pipelines below)
         atomic_fetch_add(&pc_progs_done, 1);
     }
-    while (atomic_load(&pc_progs_done) < pc_nprogs) SDL_Delay(5);
+    while (atomic_load(&pc_progs_done) < pc_nprogs && !atomic_load(&pc_prepare_stop)) SDL_Delay(5);
     for (;;) {   // pipelines, keyed exactly as draw() keys them
+        if (atomic_load(&pc_prepare_stop)) break;
         pc_yield();
         int i = atomic_fetch_add(&pc_next_pipe, 1);
         if (i >= pc_npipes) break;
@@ -4078,7 +4125,7 @@ static void *pc_worker(void *arg) {
         atomic_fetch_add(&pc_pipes_done, 1);
     }
     static _Atomic int phase1_done;
-    if (atomic_fetch_add(&phase1_done, 1) == pc_nthreads - 1) {
+    if (atomic_fetch_add(&phase1_done, 1) == pc_nthreads - 1 && !atomic_load(&pc_prepare_stop)) {
         LOG("[precompile] done: %d programs, %d pipelines in %.1f s\n", pc_nprogs, pc_npipes, (SDL_GetTicksNS() - pc_t0) / 1e9);
         pa_t0 = SDL_GetTicksNS();
     }
@@ -4100,6 +4147,7 @@ static void *pc_worker(void *arg) {
             if (play_duty > 100) play_duty = 100;
         }
         for (;;) {
+            if (atomic_load(&pc_prepare_stop)) break;
             pc_yield();
             bool released = atomic_load(&pa_released);
             if (released && widx >= play_thr) break;   // ("play now": this worker steps back)
@@ -4128,7 +4176,7 @@ static void *pc_worker(void *arg) {
             (SDL_GetTicksNS() - (pa_t0 ? pa_t0 : pc_t0)) / 1e9, atomic_load(&pa_compiled), atomic_load(&pa_cached),
             atomic_load(&pa_recorded), atomic_load(&pa_failed), atomic_load(&pa_translate_ns) / 1e9, atomic_load(&pa_spirv_ns) / 1e9);
     if (last) pa_tm_log();
-    if (last && pa_warmup_mode()) {
+    if (last && pa_warmup_mode() && !pc_prepare_only) {
         extern void vk_pipeline_cache_save(void);
         vk_pipeline_cache_save();   // (commits the warm-up record too)
         LOG("[precompile] warm-up finished: exiting (TOTK_WARMUP)\n");
@@ -4215,7 +4263,12 @@ static void pc_start_workers(void) {
     if (nt < 2) nt = 2;
     if (nt > 6) nt = 6;
     if (ncpu <= 8) nt = 1;   // (Steam Deck: 4 cores / 8 threads, the game's own threads need them)
-    if (pa_warmup_mode()) nt = ncpu > 2 ? ncpu - 1 : 1;
+    if (pa_warmup_mode()) {
+        const char *e = getenv("INKSPLASH_SHADER_WORKERS");
+        nt = e ? atoi(e) : (ncpu > 4 ? 4 : ncpu > 1 ? ncpu-1 : 1);
+        if (nt < 1) nt = 1;
+        if (nt > 8) nt = 8;
+    }
     LOG("[precompile] %d programs, %d pipelines, %d compute programs from earlier sessions, %u archive programs: building on %d threads\n",
         pc_nprogs, pc_npipes, pc_ncomps, pa_nprogs, nt);
     if (!pc_nprogs && !pc_npipes && !pa_nprogs && !pc_ncomps) return;
@@ -4244,6 +4297,58 @@ int vk_precompile_warmup_progress(int *done, int *total) {
     *total = (int)pa_nprogs;
     *done = atomic_load(&pa_done);
     return atomic_load(&pc_running) > 0;
+}
+
+// Called only by --prepare-shaders, before images or guest threads are loaded.
+// It uses the real S3 translator and driver cache without running the game.
+int vk_prepare_shaders_only(void) {
+    pc_prepare_only = true;
+    pc_start();
+    int done = 0, total = 0; uint64_t last = 0, saved = SDL_GetTicksNS();
+    extern void vk_pipeline_cache_save(void);
+    while (vk_precompile_progress(&done, &total)) {
+        uint64_t now = SDL_GetTicksNS();
+#ifdef _WIN32
+        MEMORYSTATUSEX memory = {.dwLength = sizeof memory};
+        if (!atomic_load(&pc_prepare_stop) && GlobalMemoryStatusEx(&memory) && memory.ullAvailPhys < (4ull << 30)) {
+            atomic_store(&pc_prepare_stop, true);
+            LOG("[shader-prepare] pausing for low available RAM; completed cache entries will be saved\n");
+        }
+#endif
+        if (now - last > 500000000ull) {
+            LOG("progress %.5f Preparing shaders: %d / %d\n", total ? (double)done/total : 0, done, total);
+            fflush(stdout); last = now;
+        }
+        // Whole driver caches can reach a GiB. Saving every ten seconds floods
+        // a slower disk and competes with shader reads; checkpoint once a minute
+        // and always at completion / a memory-pressure pause.
+        if (now - saved > 60000000000ull) { vk_pipeline_cache_save(); saved = SDL_GetTicksNS(); }
+        SDL_Delay(20);
+    }
+    if (atomic_load(&pc_prepare_stop)) {
+        LOG("[shader-prepare] paused: %d / %d tasks; saving completed work\n", done, total);
+        vk_pipeline_cache_save(); fflush(stdout); return 3;
+    }
+    int failed = atomic_load(&pa_failed) + pc_compute_failure_count();
+    if (!pa_nprogs) { LOG("[shader-prepare] missing or invalid asset shader archive\n"); ++failed; }
+    for (int i = 0; i < pc_nprogs; ++i) {
+        Prog *p = pc_find_prog(pc_progs[i].p.ckey);
+        if (!p || atomic_load(&p->state) != 1) ++failed;
+    }
+    for (int i = 0; i < pc_npipes; ++i) {
+        Prog *p = pc_find_prog(pc_pipes[i].ckey);
+        if (!p) { ++failed; continue; }
+        PipeKey key = pc_pipes[i].k; key.prog = p;
+        uint64_t hash = hash_words(0xcbf29ce484222325ull, &key, sizeof key);
+        Pipe *pipe = pc_take_pipe(hash ? hash : 1);
+        if (!pipe || atomic_load(&pipe->state) != 1) ++failed;
+    }
+    LOG("[shader-prepare] finished: %d tasks, %d failed\n", total, failed);
+    LOG("[shader-prepare] deferred: %d oversized asset programs (code limit %llu KiB); on-demand compilation unchanged\n",
+        atomic_load(&pa_deferred), (unsigned long long)(pa_code_limit >> 10));
+    vk_pipeline_cache_save();
+    fflush(stdout);
+    return atomic_load(&pc_prepare_stop) ? 3 : failed ? 2 : 0;
 }
 
 // ================================================================== feedback snapshots (renderer.m resolve_feedback)
@@ -4293,9 +4398,28 @@ typedef struct { NvnTexture *key; TexBackend copy; } Snap;
 static Snap snaps[16];
 static int nsnaps;
 
+static uint64_t shader_texture_handle(int stage,const ShaderTexture *s) {
+    if(s->bindless) {
+        uint32_t cb=s->bindless_cbuf,off=s->bindless_offset;
+        if(cb==2) {
+            if(off>=0x120 && off<0x160 && !(off&7))return st.img[stage][(off-0x120)/8];
+            if(off>=0x20 && off<0x120 && !(off&7))return st.tex[stage][(off-0x20)/8];
+            return 0;
+        }
+        if(cb>=3 && cb<18) {
+            Range r=st.ubuf[stage][cb-3];uint32_t handle=0;
+            if(off<=r.size && r.size-off>=4 && pc_readable(r.addr+off,4))memcpy(&handle,(const void*)(uintptr_t)(r.addr+off),4);
+            return handle;
+        }
+        return 0;
+    }
+    int slot=((int)s->handle_offset-0x20)/8;
+    return slot>=0 && slot<32?st.tex[stage][slot]:0;
+}
+
 static NvnTexture *shader_texture_object(int stage, ShaderTexture *st_) {
     int slot = ((int)st_->handle_offset - 0x20) / 8;
-    uint64_t h = (slot >= 0 && slot < 32) ? st.tex[stage][slot] : 0;
+    uint64_t h = shader_texture_handle(stage,st_);
     uint32_t tic = h & 0xFFFFF;
     if (!h || !st.tpool || tic >= (uint32_t)st.tpool->count) return NULL;
     NvnTexture *t = ((NvnTexEntry *)st.tpool->entries)[tic].tex;
@@ -4821,6 +4945,12 @@ static VkDescriptorBufferInfo cbuf_info_(int stage, ShaderInfo *si, int k, uint3
         if (prof) { int why = !c1m ? 5 : ca < HEAP_BASE ? 2 : (ca - HEAP_BASE) % al ? 3 : 4; prof_c1[why]++; prof_c1_b[why] += size; if (why == 4) prof_hmw[hm_why]++; }
         if (g_debug_frame) LOG("[upcopy] c1 st%d %llx +%llu\n", stage, (unsigned long long)(ss->code_addr + ss->const_offset), (unsigned long long)size);
         return ubo_span(guest_copy(ss->code_addr + ss->const_offset, size), size);  // (constant: shared per submission)
+    }
+    if(k==2) { // NVN texture/image handle table, also read by bindless surface instructions
+        uint32_t handles[0x200/4]={0};
+        memcpy((uint8_t*)handles+0x20,st.tex[stage],sizeof st.tex[stage]);
+        memcpy((uint8_t*)handles+0x120,st.img[stage],sizeof st.img[stage]);
+        return ubo_span(vk_transient_copy(handles,sizeof handles,256),sizeof handles);
     }
     int idx = k - 3;  // cbuf_base
     Range r = (idx >= 0 && idx < 18) ? st.ubuf[stage][idx] : (Range){0, 0};
@@ -5972,13 +6102,20 @@ static VkImageView depth_one_view(void) {
 static void texture_info(int stage, ShaderInfo *si, int i, VkDescriptorImageInfo *out, float sc[2], uint32_t wh[2]) {
     ShaderTexture *st_ = &si->tex[i];
     int slot = ((int)st_->handle_offset - 0x20) / 8;  // 64-bit handles from offset 0x20
-    uint64_t h = (slot >= 0 && slot < 32) ? st.tex[stage][slot] : 0;
+    uint64_t h = shader_texture_handle(stage,st_);
     VkImageView view = VK_NULL_HANDLE;
     VkSampler smp = VK_NULL_HANDLE;
     uint32_t tic = h & 0xFFFFF, tsc = (uint32_t)(h >> 20) & 0xFFF;
     NvnTexture *ltex = NULL; NvnSamplerDesc *lsd = NULL;   // (compare-on-non-depth fix below)
     sc[0] = sc[1] = 1;
     wh[0] = wh[1] = 0;
+    if(st_->is_image) {
+        NvnTexEntry *e=h && st.tpool && tic<(uint32_t)st.tpool->count?&((NvnTexEntry*)st.tpool->entries)[tic]:NULL;
+        view=e?vk_storage_view(e->tex,&e->view,e->has_view,st_):VK_NULL_HANDLE;
+        if(!view)FATAL("storage image binding failed: stage %d cb%u+%x handle %llx\n",stage,st_->bindless_cbuf,st_->bindless_offset,(unsigned long long)h);
+        if(e && e->tex){wh[0]=e->tex->width;wh[1]=e->tex->height;}
+        *out=(VkDescriptorImageInfo){VK_NULL_HANDLE,view,VK_IMAGE_LAYOUT_GENERAL};return;
+    }
     if (h && st.tpool && tic < (uint32_t)st.tpool->count) {
         NvnTexEntry *e = &((NvnTexEntry *)st.tpool->entries)[tic];
         NvnTexture *tex = e->tex;  // read once (finalize clears entries; nvn.h backend_exec_lock)
@@ -6092,6 +6229,7 @@ static VkDescriptorSet stage_set(Prog *p, VkDescriptorSetLayout layout, uint32_t
     // offsets. run582: the only differences such calls ever built were new copies of the same guest ranges (dyn offsets).
     // Not for shaders using global memory (gdev_map's per-call window bookkeeping) or feedback / capture substitutions.
     static int memo_skip = -1;
+    for(int ti=0;ti<si->ntex;ti++)if(si->tex[ti].is_image)memo_hit=false;
     if (memo_skip < 0) { const char *e = getenv("LARECOMP_SET_MEMO"); memo_skip = !e || *e == '1'; }   // (default on; =0 off)
     if (memo_skip && memo_hit) {
         memcpy(dyn + *ndyn, m->d, (size_t)m->nd * 4);
@@ -6105,7 +6243,7 @@ static VkDescriptorSet stage_set(Prog *p, VkDescriptorSetLayout layout, uint32_t
         if (b->set != set) continue;
         w[n] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = ds, .dstBinding = b->binding,
                                       .descriptorCount = 1, .descriptorType = b->type};
-        if (b->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER && b->binding >= 32) {
+        if ((b->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER || b->type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) && b->binding >= 32) {
             int ti = (int)b->binding - 32;
             float sc[2]; uint32_t wh[2];
             if (ti < si->ntex && pre_ii && ti < 64) { ii[n] = pre_ii[ti]; sc[0] = tex_sc[sg][ti][0]; sc[1] = tex_sc[sg][ti][1]; wh[0] = tex_wh[sg][ti][0]; wh[1] = tex_wh[sg][ti][1]; }
@@ -6272,9 +6410,39 @@ static void build_compute(void *arg) {
                                                 .pSpecializationInfo = &spec},
                                       .layout = cp->p.layout};
     VkResult r = vkCreateComputePipelines(g_vk.dev, g_vk.pcache, 1, &ci, NULL, &cp->pipe);
+    if (m) vkDestroyShaderModule(g_vk.dev, m, NULL);
     atomic_fetch_add(&stat_compiles, 1);
     atomic_store(&cp->p.state, r == VK_SUCCESS ? 1 : 2);
     if (r != VK_SUCCESS) LOG("[compute] pipeline failed: %d\n", r);
+}
+
+static bool pa_compute_job(const uint32_t *meta) {
+    uint64_t cmax = meta[2] ? meta[2] : meta[1], csize = meta[2] ? meta[3] : 0;
+    const uint8_t *code = pa_code + meta[0];
+    if (!meta[5] || !meta[6] || !meta[7] || meta[5] > 1024 || meta[6] > 1024 || meta[7] > 1024 ||
+        (uint64_t)meta[5] * meta[6] * meta[7] > 1024) {
+        LOG("[precompile] archive compute blob at %u: invalid workgroup %u/%u/%u\n", meta[0], meta[5], meta[6], meta[7]);
+        return false;
+    }
+    uint64_t hash = hash_words(0x6a09e667f3bcc908ull ^ cmax, code, (size_t)cmax);
+    hash = hash_words(hash, meta + 5, 12);
+    if (pa_warm && pa_is_warmed(hash)) return true;
+    CsProg *cp = calloc(1, sizeof *cp);
+    memcpy(cp->local, meta + 5, sizeof cp->local);
+    ShaderKey key = {0}; key.glsl = 1;
+    pthread_mutex_lock(&translate_lock);
+    maxwell_gmem_base = HEAP_BASE; maxwell_gmem_size = HEAP_MAX; maxwell_gdev_size = gdev_window_size();
+    cp->si = translate_stage((uint64_t)(uintptr_t)code, cmax, csize < 0x10000 ? csize : 0x10000, STAGE_COMPUTE, &key);
+    pthread_mutex_unlock(&translate_lock);
+    bool ok = cp->si && cp->si->msl;
+    if (!ok) LOG("[precompile] archive compute blob at %u: translate failed: %s\n", meta[0], cp->si ? cp->si->error : "no result");
+    if (ok) { cp->p.vi = cp->si; build_compute(cp); ok = atomic_load(&cp->p.state) == 1; }
+    if (ok) pa_warm_add(hash);
+    if (cp->pipe) vkDestroyPipeline(g_vk.dev, cp->pipe, NULL);
+    if (cp->p.layout) vkDestroyPipelineLayout(g_vk.dev, cp->p.layout, NULL);
+    if (cp->p.set_layout[0]) vkDestroyDescriptorSetLayout(g_vk.dev, cp->p.set_layout[0], NULL);
+    if (cp->si) maxwell_free(cp->si); free(cp);
+    return ok;
 }
 
 static struct CsEnt { uint64_t addr; CsProg *cp; } g_cs_tab[256];  // compute programs by code address
@@ -6292,6 +6460,14 @@ static CsProg *pc_cs_get(uint64_t ck, CsProg *put) {   // the program under ck; 
     if (!r && put && !pc_cstab[i].key) { pc_cstab[i].key = ck; pc_cstab[i].cp = put; r = put; }
     pthread_mutex_unlock(&pc_mu);
     return r;
+}
+static int pc_compute_failure_count(void) {
+    int failed = 0;
+    for (int i = 0; i < pc_ncomps; ++i) {
+        CsProg *cp = pc_cs_get(pc_comps[i].ckey, NULL);
+        if (!cp || atomic_load(&cp->p.state) != 1) ++failed;
+    }
+    return failed;
 }
 static uint64_t pc_comp_key(uint64_t code_hash, const uint32_t local[3]) {
     uint64_t k = hash_words(code_hash ^ PC_SEEN_CS, local, 12);
@@ -6353,12 +6529,32 @@ static void pc_comp_build(const PcComp *r) {
     build_compute(cp);
 }
 
+static bool compute_image_kinds_match(ShaderInfo *si,ShaderKey *key) {
+    if(!si)return true;
+    bool match=true;
+    for(int i=0;i<si->ntex;i++) {
+        ShaderTexture *s=&si->tex[i];
+        if(!s->is_image || !s->image_write || s->image_atomic)continue;
+        uint64_t h=shader_texture_handle(5,s);uint32_t tic=(uint32_t)h&0xfffff;
+        NvnTexEntry *e=h && st.tpool && tic<(uint32_t)st.tpool->count?&((NvnTexEntry*)st.tpool->entries)[tic]:NULL;
+        uint32_t fmt=e && e->tex?e->has_view && (e->view.setmask&4)?e->view.format:e->tex->format:0;
+        uint8_t kind=0;
+        switch(fmt) {
+        case 0x03:case 0x08:case 0x0b:case 0x0f:case 0x14:case 0x17:case 0x27:case 0x2c:case 0x2f:case 0x3e:kind=2;break;
+        case 0x04:case 0x09:case 0x0c:case 0x10:case 0x15:case 0x18:case 0x28:case 0x2d:case 0x30:kind=1;break;
+        }
+        if(s->image_kind!=kind)match=false;
+        if(key)key->attr_kind[i]=kind;
+    }
+    return match;
+}
+
 static CsProg *compute_program(NvnProgram *np) {
     NvnShaderStage *ss = &np->stages[5];
     if (!ss->code_addr) return NULL;
     struct CsEnt *tab = g_cs_tab;
     int n = g_cs_n;
-    for (int i = 0; i < n; i++) if (tab[i].addr == ss->code_addr) return tab[i].cp;
+    for (int i = 0; i < n; i++) if (tab[i].addr == ss->code_addr && compute_image_kinds_match(tab[i].cp->si,NULL)) return tab[i].cp;
     uint32_t local[3];
     for (int i = 0; i < 3; i++) {
         local[i] = ss->control ? *(const uint32_t *)(ss->control + 0x748 + 4 * i) : 1;
@@ -6372,7 +6568,7 @@ static CsProg *compute_program(NvnProgram *np) {
         chash = hash_words(0x6a09e667f3bcc908ull ^ cmax, (const void *)(uintptr_t)ss->code_addr, (size_t)cmax);
         ck = pc_comp_key(chash, local);
         CsProg *q = pc_cs_get(ck, NULL);
-        if (q && atomic_load(&q->p.state) != 2) {   // (built or being built; a failed one is translated again below)
+        if (q && atomic_load(&q->p.state) != 2 && compute_image_kinds_match(q->si,NULL)) {   // (built or being built; a failed one is translated again below)
             if (n < 256) { tab[n].addr = ss->code_addr; tab[n].cp = q; g_cs_n = n + 1; }
             return q;
         }
@@ -6386,6 +6582,11 @@ static CsProg *compute_program(NvnProgram *np) {
     k.glsl = 1;
     pthread_mutex_lock(&translate_lock);
     cp->si = translate_stage(ss->code_addr, cmax, csize, STAGE_COMPUTE, &k);
+    if(cp->si && cp->si->msl && !compute_image_kinds_match(cp->si,&k)) {
+        maxwell_free(cp->si);
+        cp->si=translate_stage(ss->code_addr,cmax,csize,STAGE_COMPUTE,&k);
+        ck=0; // typed variants keep their SPIR-V cache, but are not generic compute history records
+    }
     pthread_mutex_unlock(&translate_lock);
     cp->p.vi = cp->si;
     if (!cp->si->msl) {
@@ -6456,6 +6657,7 @@ static void dispatch_compute(uint32_t gx, uint32_t gy, uint32_t gz) {
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, cp->pipe);
     vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, cp->p.layout, 0, 1, &ds, ncdyn, cdyn);
     vkCmdDispatch(cb, gx, gy, gz);
+    for(int i=0;i<cp->si->ntex;i++)if(cp->si->tex[i].is_image && cp->si->tex[i].image_write){gmem_wr_epoch++;break;}
     stat_dispatches++; chunk_draws++;
     if (g_debug_frame)   // (with LARECOMP_SAVE_MSL=1 its GLSL is build/glsl/<cs>_cs.glsl)
         LOG("[dispatch] %ux%ux%u local %ux%ux%u cs %llx gmem %d ntex %d\n", gx, gy, gz, cp->local[0], cp->local[1], cp->local[2],
@@ -8759,6 +8961,15 @@ static void exec_list(uint64_t handle, int depth) {
             if (frozen < 0) {
                 const char *e = getenv("LARECOMP_VK_COUNTER"), *dr = getenv("TOTK_DYNRES"), *fp = getenv("TOTK_FPS");
                 frozen = e && !strcmp(e, "frozen");
+                // Fixed-resolution compatibility policy: the current backend's
+                // type-0 clock measures CPU translation, not GPU work. Leaving
+                // it running makes the game's DRS shrink the scene even with
+                // the menu switch off. Suppress only this timing feedback;
+                // sample/coverage queries still use their real GPU results.
+                if (!e && dr && atoi(dr) == 0) {
+                    frozen = 2;
+                    LOG("[vk] dynamic resolution OFF: suppressing type-0 intra-frame timing feedback\n");
+                }
                 if (e && !strncmp(e, "scale:", 6) && atof(e + 6) > 0) cscale = atof(e + 6);
                 else if (dr && atoi(dr) > 0 && fp && atoi(fp) > 30) cscale = atoi(fp) / 30.0;
                 if (cscale != 1) LOG("[vk] counter clock x%.2f (dynamic resolution aims at %.0f fps)\n", cscale, 30 * cscale);
@@ -8782,7 +8993,7 @@ static void exec_list(uint64_t handle, int depth) {
                 for (const char *p = e; p && *p;) { long t = strtol(p, (char **)&p, 10); if (t >= 0 && t < 31) tmask |= 1u << t; if (*p == ',') p++; else break; }
             }
             double k = type < 31 && (tmask & (1u << type)) ? cscale : 1;
-            if (out) { out[0] = v; out[1] = frozen ? frame_ts : cbase + (uint64_t)((double)(SDL_GetTicksNS() - cbase) * k); }
+            if (out) { out[0] = v; out[1] = (frozen == 1 || (frozen == 2 && type == 0)) ? frame_ts : cbase + (uint64_t)((double)(SDL_GetTicksNS() - cbase) * k); }
             if (g_debug_frame) LOG("[counter] type %u -> %llx value %llu\n", type, (unsigned long long)r->x[1], (unsigned long long)v);
             break;
         }

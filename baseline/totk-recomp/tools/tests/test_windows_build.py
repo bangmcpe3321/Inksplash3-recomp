@@ -20,6 +20,17 @@ MOUSE_AIM_TEST = ROOT / 'tools' / 'tests' / 'windows_mouse_aim.cpp'
 
 
 class WindowsBuildTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == 'nt' and os.environ.get('CC'), 'requires native Windows Clang')
+    def test_spirv_cache_execution_model_and_structure(self):
+        with tempfile.TemporaryDirectory(prefix='inksplash3-spirv-test-') as directory:
+            exe = Path(directory)/'spirv-cache-test.exe'
+            result = subprocess.run([os.environ['CC'],'-std=c17','-O2',
+                str(ROOT/'tools/tests/spirv_cache.c'),'-o',str(exe)],capture_output=True,text=True,timeout=60)
+            self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+            result = subprocess.run([str(exe)],capture_output=True,text=True,timeout=30)
+            self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+            self.assertIn('execution-model checks passed',result.stdout)
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix='inksplash3-build-test-')
         self.addCleanup(self.temp.cleanup)
@@ -210,13 +221,24 @@ class WindowsBuildTests(unittest.TestCase):
             translated = subprocess.run([str(exe), str(work)], capture_output=True, text=True, timeout=30)
             self.assertEqual(translated.returncode, 0, translated.stdout + translated.stderr)
             self.assertIn('LEA.HI tests passed', translated.stdout)
-            for i in range(4):
-                shader = work / f'lea_hi_{i}.comp'
-                spirv = work / f'lea_hi_{i}.spv'
+            for name in [f'{prefix}_{i}' for prefix in ('lea_hi','gather_ptp') for i in range(4)]+['surface_gpu','ms_gpu','al2p']:
+                shader = work / f'{name}.comp'
+                spirv = work / f'{name}.spv'
                 validated = subprocess.run([str(glslc), '-fshader-stage=compute', str(shader), '-o', str(spirv)],
                                            capture_output=True, text=True, timeout=60)
                 self.assertEqual(validated.returncode, 0, validated.stdout + validated.stderr)
                 self.assertTrue(spirv.is_file() and spirv.stat().st_size > 0)
+            # Explicit opt-in: small offscreen GPU readbacks, never gameplay.
+            if os.environ.get('INKSPLASH_GPU_TEST') == '1':
+                gpu_test=work/'vulkan-shader-ops.exe'
+                sdk=Path(os.environ['VULKAN_SDK'])
+                built=subprocess.run([str(cxx),'-std=c++20','-O1','-fms-runtime-lib=dll',
+                    f'-I{sdk / "Include"}',str(ROOT/'tools/tests/vulkan_shader_ops.cpp'),
+                    str(sdk/'Lib/vulkan-1.lib'),'-o',str(gpu_test)],capture_output=True,text=True,timeout=120)
+                self.assertEqual(built.returncode,0,built.stdout+built.stderr)
+                ran=subprocess.run([str(gpu_test),str(work)],capture_output=True,text=True,timeout=60)
+                self.assertEqual(ran.returncode,0,ran.stdout+ran.stderr)
+                self.assertIn('readback passed',ran.stdout)
 
     @unittest.skipUnless(os.name == 'nt' and os.environ.get('CXX'),
                          'requires native Windows Clang')
@@ -230,6 +252,44 @@ class WindowsBuildTests(unittest.TestCase):
         tested = subprocess.run([str(exe)], capture_output=True, text=True, timeout=30)
         self.assertEqual(tested.returncode, 0, tested.stdout + tested.stderr)
         self.assertIn('idle controller and capture reset passed', tested.stdout)
+
+    @unittest.skipUnless(os.name == 'nt' and os.environ.get('CXX'), 'requires native Windows Clang')
+    def test_audio_aux_without_device(self):
+        exe = self.work / 'audio-aux-test.exe'
+        built = subprocess.run([os.environ['CXX'], '-std=c++20', '-O2', '-fno-exceptions',
+            '-march=x86-64-v3', '-fms-runtime-lib=dll', '-Wno-everything',
+            '-DWIN32_LEAN_AND_MEAN', '-DNOMINMAX', '-D_CRT_SECURE_NO_WARNINGS',
+            '-I'+str(ROOT/'runtime'), str(ROOT/'tools/tests/windows_audio_aux.cpp'),
+            str(ROOT/'runtime/rt_core.cpp'), '-lole32', '-luuid', '-o', str(exe)],
+            capture_output=True, text=True, timeout=120)
+        self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+        tested = subprocess.run([str(exe)], capture_output=True, text=True, timeout=30)
+        self.assertEqual(tested.returncode, 0, tested.stdout + tested.stderr)
+        self.assertIn('bounded returns and recovery passed', tested.stdout)
+
+    @unittest.skipUnless(os.name == 'nt' and os.environ.get('CC') and os.environ.get('VULKAN_SDK'),
+                         'requires native Windows Clang and Vulkan SDK')
+    def test_vram_budget_without_device(self):
+        exe = self.work / 'vram-budget-test.exe'
+        sdk = Path(os.environ['VULKAN_SDK'])
+        built = subprocess.run([os.environ['CC'], '-std=gnu17', '-O2', '-Wno-everything',
+            '-I'+str(ROOT/'runtime/nvn/shim'), '-I'+str(sdk/'Include'),
+            str(ROOT/'tools/tests/windows_vram_budget.c'), str(sdk/'Lib/vulkan-1.lib'),
+            '-o', str(exe)], capture_output=True, text=True, timeout=120)
+        self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+        tested = subprocess.run([str(exe)], capture_output=True, text=True, timeout=30)
+        self.assertEqual(tested.returncode, 0, tested.stdout + tested.stderr)
+        self.assertIn('required flags and override passed', tested.stdout)
+
+    @unittest.skipUnless(os.name=='nt' and os.environ.get('CXX'),'requires native Windows Clang')
+    def test_portable_paths_bindings_and_settings(self):
+        exe=self.work/'portable-test.exe'
+        built=subprocess.run([os.environ['CXX'],'-std=c++20','-O1','-fms-runtime-lib=dll',
+            str(ROOT/'tools/tests/windows_portable.cpp'),'-o',str(exe)],capture_output=True,text=True,timeout=90)
+        self.assertEqual(built.returncode,0,built.stdout+built.stderr)
+        tested=subprocess.run([str(exe),str(self.work/'portable data')],capture_output=True,text=True,timeout=30)
+        self.assertEqual(tested.returncode,0,tested.stdout+tested.stderr)
+        self.assertIn('settings preservation passed',tested.stdout)
 
     @unittest.skipUnless(os.name == 'nt' and os.environ.get('CXX'),
                          'requires native Windows Clang')

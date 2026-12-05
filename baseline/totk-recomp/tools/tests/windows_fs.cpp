@@ -17,6 +17,7 @@ static auto& imports() {
 }
 HleReg::HleReg(const char* name, GuestFn fn) { imports()[name] = fn; }
 extern "C" uint64_t nvn_present_count() { return 0; }
+extern "C" void inksplash_ach_save_loaded() {}
 
 static void call(const char* name, Ctx& c) {
     auto it = imports().find(name);

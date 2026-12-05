@@ -16,6 +16,10 @@ from unittest.mock import patch
 sys.path.insert(0,str(Path(__file__).resolve().parent))
 from nup import Nup
 import setup
+import native
+import shutil
+import settings
+import toolchain
 
 
 def fixture(path, name='hello.bin', data=b'hello', codec=0):
@@ -174,6 +178,120 @@ class SetupTests(unittest.TestCase):
             self.assertTrue(Path(env[key]).is_relative_to(data))
         self.assertEqual(env['TOTK_DYNRES'],'0')
         self.assertNotIn('TOTK_TEST_INPUT_ONLY',env)
+
+    def test_settings_preserve_edits_and_add_documented_defaults(self):
+        file=self.root/'recomp_settings.ini';file.write_text('; my comment\nTOTK_MOUSE_SENS=3.7\nunknown=value\n')
+        settings.ensure_defaults(self.root);settings.ensure_defaults(self.root)
+        text=file.read_text();self.assertIn('; my comment',text);self.assertIn('unknown=value',text)
+        self.assertEqual(text.count('TOTK_MOUSE_SENS='),1);self.assertIn('TOTK_MOUSE_SENS=3.7',text)
+        self.assertIn('pad.a=B',(self.root/'controls.ini').read_text())
+
+    def test_big_picture_follows_mode_but_respects_window_choice(self):
+        settings.ensure_defaults(self.root)
+        env={'RECOMPLAUNCHER_MODE':'bigpicture','RECOMPLAUNCHER_PAD':'playstation'}
+        settings.apply_settings(env,self.root);self.assertEqual(env['TOTK_FULLSCREEN'],'1');self.assertEqual(env['TOTK_PAD_PROMPTS'],'playstation')
+        (self.root/'recomp_settings.ini').write_text('TOTK_FULLSCREEN=0\n')
+        settings.apply_settings(env,self.root);self.assertEqual(env['TOTK_FULLSCREEN'],'0')
+
+    def test_portable_toolchain_does_not_fetch_without_license(self):
+        with patch.dict(os.environ,{'ProgramFiles(x86)':str(self.root/'not-installed')}):
+            with self.assertRaisesRegex(RuntimeError,'license'):
+                toolchain.toolchain_args(self.root,self.root,False)
+        self.assertFalse((self.root/'cache').exists())
+
+    def test_cancelled_lift_does_not_repeat_the_completed_import(self):
+        install=self.root/'install';data=self.root/'data';install.mkdir();data.mkdir()
+        (install/'release-build.txt').write_text('build1');(install/'generation-build.txt').write_text('gen1')
+        game=self.root/'base.nsp';game.write_bytes(b'my-copy')
+        args=argparse.Namespace(**{key:None for key in ('game','update','dlc1','dlc2','dlc3','prod_keys','title_keys')})
+        args.game=str(game);args.update=str(game)
+        args.source_build=True
+        def imported(_args,_install,stage,_inputs):
+            for module,expected in setup.BUILD_IDS.items():
+                file=stage/'exefs'/module;file.parent.mkdir(exist_ok=True)
+                file.write_bytes(b'NSO0'+bytes(60)+bytes.fromhex(expected))
+            file=stage/'romfs/Pack/Params.pack.zs';file.parent.mkdir(parents=True);file.touch()
+        with patch.object(setup,'toolchain_args',return_value=[]),patch.object(setup,'encrypted',side_effect=imported) as decrypt,\
+             patch.object(setup,'run',side_effect=RuntimeError('simulated cancellation')):
+            for _ in range(2):
+                with self.assertRaisesRegex(RuntimeError,'simulated cancellation'):setup.prepare(args,install,data)
+            self.assertEqual(decrypt.call_count,1)
+            marker=data/'cache/build/keep-compiled-object';marker.write_text('retained')
+            addon=self.root/'bonus.nsp';addon.touch();args.dlc1=str(addon)
+            with self.assertRaisesRegex(RuntimeError,'simulated cancellation'):setup.prepare(args,install,data)
+            self.assertEqual(decrypt.call_count,2);self.assertEqual(marker.read_text(),'retained')
+        self.assertTrue((data/'imported.json').is_file());self.assertTrue((data/'game/exefs/main').is_file())
+        self.assertFalse((data/'prepared.json').exists())
+
+    def test_worker_budget_and_low_memory_stop_only_the_owned_build(self):
+        with patch.object(setup,'available_memory',return_value=8*1024**3),patch.object(setup.os,'cpu_count',return_value=12):
+            self.assertEqual(setup.worker_limits(),(3,3))
+        with patch.object(setup,'available_memory',return_value=3*1024**3):self.assertEqual(setup.worker_limits(),(1,1))
+        class Child:
+            pid=424242
+            def poll(self):return None
+        class Event:
+            def wait(self,_):return False
+        issues=[]
+        with patch.object(setup,'available_memory',return_value=1024**3),patch.dict(os.environ,{'SystemRoot':str(self.root)}),\
+             patch.object(setup.subprocess,'run') as kill:
+            setup.watch_build_memory(Child(),Event(),issues)
+        self.assertEqual(kill.call_args.args[0][-4:],['/PID','424242','/T','/F'])
+        self.assertIn('Completed objects are retained',issues[0])
+
+    def native_fixture(self):
+        install=self.root/'install';data=self.root/'data';install.mkdir();data.mkdir()
+        (install/'release-build.txt').write_text('native-v1');(install/'native').mkdir()
+        files={}
+        for name in ('inksplash3.exe','msvcp140.dll','vcruntime140.dll','vcruntime140_1.dll'):
+            file=install/'native'/name;file.write_bytes(b'MZsynthetic-not-executed-'+name.encode())
+            files[name]=dict(bytes=file.stat().st_size,sha256=native.digest(file))
+        for module,build in setup.BUILD_IDS.items():
+            header=bytearray(256);header[:4]=b'NSO0';header[64:96]=bytes.fromhex(build)
+            for i,(offset,address,size) in enumerate(((256,0,16),(272,16,0),(272,16,0))):
+                struct.pack_into('<III',header,16+i*16,offset,address,size);struct.pack_into('<I',header,96+i*4,size)
+            file=data/'game/exefs'/module;file.parent.mkdir(parents=True,exist_ok=True);file.write_bytes(header+bytes(16))
+        params=data/'game/romfs/Pack/Params.pack.zs';params.parent.mkdir(parents=True);params.touch()
+        decoder=install/'source/baseline/totk-recomp/tools/nso.py';decoder.parent.mkdir(parents=True)
+        shutil.copyfile(Path(__file__).resolve().parents[2]/'baseline/totk-recomp/tools/nso.py',decoder)
+        spec=dict(format=1,files=files,build_ids=setup.BUILD_IDS,images={module:dict(bytes=16,sha256=hashlib.sha256(bytes(16)).hexdigest()) for module in setup.BUILD_IDS})
+        (install/'native-build.json').write_text(json.dumps(spec))
+        args=argparse.Namespace(**{key:None for key in ('game','update','dlc1','dlc2','dlc3','prod_keys','title_keys')})
+        return install,data,args,spec
+
+    def test_prebuilt_setup_never_lifts_compiles_or_downloads_tools(self):
+        install,data,args,spec=self.native_fixture();run=setup.run;commands=[]
+        def decode(command,*a,**kw):
+            self.assertTrue(str(command[1]).endswith('nso.py'));commands.append(command);return run(command,*a,**kw)
+        with patch.object(setup,'toolchain_args',side_effect=AssertionError('compiler must not run')),patch.object(setup,'run',side_effect=decode):
+            setup.prepare(args,install,data);self.assertEqual(len(commands),2)
+            setup.prepare(args,install,data);self.assertEqual(len(commands),2)
+        build=data/'cache/build';self.assertTrue((data/'prepared.json').is_file())
+        self.assertFalse((build/'gen').exists());self.assertFalse((data/'cache/toolchain').exists())
+        self.assertEqual((build/'build-vk/inksplash3.exe').read_bytes(),(install/'native/inksplash3.exe').read_bytes())
+        # A changed image is refused before the final completion receipt.
+        (data/'prepared.json').unlink();spec['images']['main']['sha256']='0'*64
+        (install/'native-build.json').write_text(json.dumps(spec))
+        with self.assertRaisesRegex(ValueError,'does not match this prebuilt'):setup.prepare(args,install,data)
+        self.assertFalse((data/'prepared.json').exists())
+
+    def test_missing_or_tampered_prebuilt_bundle_has_no_silent_source_fallback(self):
+        install,data,args,spec=self.native_fixture()
+        (install/'native/msvcp140.dll').write_bytes(b'damaged')
+        with patch.object(setup,'toolchain_args',side_effect=AssertionError('must not fall back')):
+            with self.assertRaisesRegex(RuntimeError,'missing or damaged'):setup.prepare(args,install,data)
+        (install/'native-build.json').unlink()
+        with self.assertRaisesRegex(RuntimeError,'prebuilt native program is missing'):setup.prepare(args,install,data)
+
+    def test_private_toolchain_paths_survive_relocation_and_reach_game(self):
+        portable=self.root/'cache/toolchain/msvc';portable.mkdir(parents=True)
+        spec={'PATH':[str(portable/'VC/Redist/CRT')],'INCLUDE':[str(portable/'include')],'LIB':[],'LIBPATH':[]}
+        (portable/'env.json').write_text(json.dumps(spec))
+        toolchain.portable_spec(portable)
+        moved=self.root/'moved data';moved.mkdir();(self.root/'cache').rename(moved/'cache')
+        env={'PATH':'original'};toolchain.runtime_environment(env,moved)
+        self.assertIn(str(moved/'cache/toolchain/msvc/VC/Redist/CRT'),env['PATH'])
+        self.assertNotIn(str(portable),env['PATH']);self.assertTrue(env['PATH'].endswith('original'))
 
 
 if __name__=='__main__':unittest.main()

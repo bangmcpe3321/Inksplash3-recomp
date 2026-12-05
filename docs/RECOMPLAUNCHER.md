@@ -1,12 +1,18 @@
 # RecompLauncher support
 
 The portable **Windows x64** release uses the same `Inksplash3.exe` for setup and
-Play. The release contains the runtime/recompiler source, Python, Ninja, Opus,
-Vulkan headers/libraries and the .NET host. Game code, images, assets, keys and
-saves are not shipped. The first setup builds game-specific code locally, which
-can take hours. Visual Studio C++ Build Tools with Clang and the Windows SDK must
-already be installed. Setup does not install software, download tools, request
-administrator access or update itself.
+Play, and includes an **already-built native program** plus app-local C++ runtime
+DLLs. Players do not lift code, run Ninja/Clang, install Visual Studio, or download
+a compiler. Setup imports the player's own v12.0.0 dump, decodes main/SDK memory
+images and verifies their hashes against `native-build.json`, then installs the
+native program into the private cache. Original NSO images, ROM assets, dumps,
+keys and saves are not included in the archive. The native executable contains
+the compiled game functions, as in the Splatoon 2 packaging approach.
+
+Python is bundled for import coordination and image decoding; it is not a request
+to install system Python. Importing/decrypting large packages still takes time,
+but the multi-hour CPU lift/build is absent from normal player setup. There are
+no administrator, registry, global PATH or self-update changes.
 
 ## Player setup
 
@@ -19,8 +25,9 @@ administrator access or update itself.
    own `prod.keys` and `title.keys`. Optional Battle Boosting Bonuses, Inkopolis
    and Side Order NSPs have separate rows. Keys are passed by path, used only for
    this import, and neither logged nor kept in the build.
-4. Run Set Up. Later Play starts the prepared game directly. Current setup returns
-   `progress 1 Already built`; runtime updates reuse the retained dump and lift.
+4. Run Set Up. No C++ compiler option is needed. Later Play starts the prepared
+   native game directly. Current setup returns `progress 1 Already built`;
+   runtime updates reuse the retained dump and decoded images.
 
 The measured v12.0.0 NSO build IDs are:
 
@@ -43,9 +50,19 @@ Direct use of the new entry point supports the same options:
 ```
 
 `--data=PATH` selects one portable root; `RECOMPLAUNCHER_DATA` otherwise selects
-it, falling back to `recompdata` beside this new entry point. Without a completed
-setup, running it with no arguments gives setup instructions and exits. Existing
-native development binaries and `scripts/run-windows.py` keep their behavior.
+it, falling back to `recompdata` beside this new entry point. Running it with no
+arguments outside RecompLauncher opens the standalone copy picker/settings window.
+Its shoulders move focus, D-pad navigates, bottom button selects and right button
+goes back. Native Windows pickers remain available to keyboard/mouse users.
+`--cli` selects command-line Play; `--prepare` is always windowless. Unprepared CLI
+Play gives setup instructions and exits. Existing development paths remain the
+default for native development binaries and `scripts/run-windows.py`.
+
+For RecompLauncher's local-build check, choose the **extracted portable release
+folder containing Inksplash3.exe and recomplauncher.json**, not the source checkout.
+The source folder intentionally contains no executable. Save paths appear after
+the first settings initialization/game save; missing-save notices before then
+are expected. Choosing this folder remains a manual player action.
 
 ## Data and cancellation
 
@@ -54,19 +71,24 @@ Every player-created path is beneath the chosen data root:
 | Manifest path | Writer / purpose |
 | --- | --- |
 | `game/` | Verified retained ExeFS/RomFS and separate DLC trees |
-| `cache/build/` | Generator, Ninja, compiler outputs and private executable |
+| `cache/build/` | Decoded main/SDK images, native program and its runtime DLLs |
 | `cache/runtime/` | Native current directory; relative shader/debug cache files |
+| `cache/toolchain/` | Developer source-build option only; unused for player packages |
 | `userdata/save/` | Native save mount, using `TOTK_USERDATA` |
 | `recomp_settings.ini` | Existing native settings loader and RecompLauncher |
+| `controls.ini` | Remappable PC keys and SDL3 gamepad buttons |
 | `logs/` | Last ten native run logs; setup output is also captured by RecompLauncher |
 | `prepared.json` | Published only when all build outputs are present |
 
 An OS file lock prevents simultaneous setup/play and releases when a process dies.
 An interrupted import has no completion receipt. The next setup discards only its
 known `importing` scratch directory; retained content is replaced after validation.
-Interrupted generation is regenerated before compilation. No directory lock can
-strand setup after RecompLauncher cancels its process tree. Settings changes do
-not invalidate the generated code or require another import.
+Successful imports have a separate `imported.json` receipt, so canceled preparation
+does not decrypt/copy the game again. Native files and decoded images are verified
+before a new `prepared.json` is published. Missing/corrupted bundles fail with an
+extract-again message; they never silently fall back to a multi-hour source build.
+Settings changes do not require another import or image decode. The source-build
+resume and RAM controls below apply only to the explicit developer workflow.
 
 There is no legacy path in the manifest and no automatic save migration. Existing
 development saves stay where they are; restore an existing backup through the
@@ -74,7 +96,8 @@ launcher's Saves feature when moving to this new portable entry point.
 
 The inherited Linux GUI's update check and button are disabled when
 `RECOMPLAUNCHER=1`; the native runtime and new setup have no self-updater. Packaging
-downloads dependencies at maintainer build time only. The new portable package is
+downloads bundled dependencies at maintainer build time. Player preparation does
+not download a compiler. The portable package is
 Windows-only. No Linux/macOS release, AppImage, Proton or Steam Deck compatibility
 is claimed by this integration, so its manifest names only the Windows program.
 The retained Linux development workflow is not a portable release.
@@ -82,14 +105,16 @@ The retained Linux development workflow is not a portable release.
 ## Packaging
 
 ```powershell
-python scripts/package-windows.py --out D:\release-work --version v0.1.0-preview `
+python scripts/package-windows.py --out D:\release-work --version v0.3.0-preview `
   --dotnet D:\tools\dotnet\dotnet.exe `
-  --opus-lib D:\work\deps\opus-install\lib\opus.lib `
+  --native-exe D:\work\build-vk\inksplash3.exe `
+  --native-images D:\work\img `
+  --crt-dir "C:\Program Files\Microsoft Visual Studio\18\Community\VC\Redist\MSVC\14.51.36231\x64\Microsoft.VC145.CRT" `
   --vulkan-sdk C:\VulkanSDK\1.4.363.1
 ```
 
 Use a .NET 8 SDK. The script publishes a self-contained host, bundles pinned
-Python dependencies and tools, copies the manifest to the archive root beside
+Python dependencies, SDL3, the native executable and its CRT DLLs, copies the manifest to the archive root beside
 `Inksplash3.exe`, and writes `Inksplash3-VERSION-Windows-x64.zip` plus its SHA256.
 Keep experimental builds as GitHub pre-releases; creating a local archive does not
 publish a release. `recompdata` must never be packed.
@@ -98,49 +123,88 @@ Validate before publishing, with `jsonschema` installed in the maintainer's Pyth
 
 ```powershell
 python scripts/check-recomplauncher.py --schema D:\reference\recomplauncher.schema.json `
-  --archive D:\release-work\Inksplash3-v0.1.0-preview-Windows-x64.zip
+  --archive D:\release-work\Inksplash3-v0.3.0-preview-Windows-x64.zip
 python -m unittest discover -s scripts/launcher -p test_setup.py -v
 ```
 
+## Developer source builds
+
+Source compilation is still available explicitly. Package with `--source-build`
+and supply `--opus-lib`, `--vulkan-sdk`, and `--llvm` instead of the native inputs.
+That developer package's manifest passes `--source-build` and exposes the optional
+portable Microsoft SDK/license option. Ordinary player packages expose neither.
+A source checkout can also use the documented `scripts/gen-windows.py` and
+`scripts/build-windows.ps1` directly.
+
+Source lifting uses up to four RAM-bounded processes, atomic hashed checkpoints,
+and a worklist register-state analysis. Retry reuses verified code files; changed
+container paths/add-ons retain objects when both NSOs are byte-identical. Compiler
+workers reserve 3 GiB and allow about 1.5 GiB per worker; a 2 GiB free-RAM guard
+stops only the owned build tree and retains completed objects. This slower path
+can still take hours and is not the normal player setup.
+
 ## Standards report
 
-Added: named game/update/DLC/key inputs, portable setup/start, INI settings,
-save/log/cache paths, actions, a repeatable portable packaging script and the
-theme-aware README badge. Source, manifest, packaging and badge use separate
-commits, as requested by the upstream guide.
+Added: named inputs, portable setup/start, standalone copy/settings windows,
+controller navigation, SDL3 input and remapping, focus handling, confirmed quit,
+Big Picture fullscreen defaults, host button labels in the runtime menu,
+commented settings that preserve edits, native portable.txt support, an optional
+developer source-build option, and a repeatable prebuilt packaging script. The README badge
+was removed at the project owner's request and remains absent.
 
 Validation records and explicit remaining test limits are listed in
-`RECOMPLAUNCHER_VALIDATION.md`. No first-use download or self-update occurs during
-setup/play. The catalog was checked by repository name; no matching listing was
-found, so the badge links to the RecompLauncher home page.
+`RECOMPLAUNCHER_VALIDATION.md`. RecompLauncher player settings do not invalidate
+generated code. Fullscreen `auto` follows `RECOMPLAUNCHER_MODE=bigpicture`;
+explicit window/fullscreen choices win. `RECOMPLAUNCHER_PAD` changes only runtime
+menu labels; game tutorial artwork is unchanged. Direct development binaries can
+opt into portable data with portable.txt beside the executable. No saves migrate
+automatically.
+
+To skip the opening tutorial, close the game and open the standalone
+`Inksplash3.exe` window, then choose **Skip Tutorial** after creating your
+character. For a launcher-managed custom data directory, run
+`Inksplash3.exe --skip-tutorial --data="PATH"` with that directory. The action
+backs up the save and does not launch gameplay. See `WINDOWS.md` for restore
+instructions and supported-version limits.
+
+## Achievement bridge
+
+The vendored [Recomp Achievements SDK](https://github.com/elripalda/RecompAchievements)
+connects only when `RL_SESSION` is supplied. Frames poll launcher-delivered rules,
+leaderboards and presence; opening a save schedules a save-loaded notification.
+Scripted test inputs select Casual mode. There is no account or remote server in
+the game bridge. The SDK and its third-party license notices are retained.
+
+The SDK uses 32-bit addresses while Switch pointers are 64-bit. This bridge exposes
+two explicit banks for a **project-specific** memory-rule set:
+
+| SDK address | Guest region |
+| --- | --- |
+| `0x00000000..0x0fffffff` | Main module offset |
+| `0x10000000..0xffffffff` | Guest heap offset, subtract `0x10000000` |
+
+Reads must fit entirely in the actual mapped region; invalid reads return zero
+bytes. These are not truncated Switch pointers or a claim of an existing public
+achievement set. No game-specific achievement, Beaten/Mastered or score rules
+have been authored/validated. The offline fixture uses synthetic memory and a
+private local pipe; it never awards anything to a player account.
 
 Remaining standards improvements:
 
-- **Portable native compiler (large):** setup still needs preinstalled Visual
-  Studio C++ tools; bundling a properly licensed compiler/linker environment would
-  remove that first-install requirement.
-- **Linux and macOS packages (large):** build portable libraries and test native
+- **Linux and macOS packages (deferred by the owner):** build portable libraries and test native
   setup/play before adding those programs to this manifest. Flatpak setup cannot
   depend on host programs; Steam Deck and Proton remain untested.
-- **Standalone copy picker (medium):** the release entry point accepts paths;
-  standalone players currently use command-line setup rather than a controller UI.
-- **Controller completion (large):** full gameplay, controller-driven setup/quit,
-  remapping, background input handling and SDL3 need a dedicated input pass.
-- **Big Picture integration (medium):** fullscreen defaults and player-specific
-  button glyphs do not yet use `RECOMPLAUNCHER_MODE` / `RECOMPLAUNCHER_PAD`.
-- **More readable settings (small):** the existing INI format is retained and the
-  supported video settings are exposed; document all remaining runtime options
-  and provide commented standalone defaults without replacing user settings.
-- **`portable.txt` (small):** the new entry point is already portable, but native
-  development binaries do not implement this marker.
-- **Recomp Achievements (large):** integrate achievements, Beaten/Mastered status
-  and leaderboards after gameplay behavior is stable:
-  <https://github.com/elripalda/RecompAchievements>.
+- **Physical controller and gameplay checks:** verify the new SDL3 backend,
+  hotplug, gyro, remapping, window focus, standalone pickers and confirmed quit on
+  hardware. Only offline tests/build checks are claimed here.
+- **Game achievement set:** identify stable game state and author/test real
+  achievements, Beaten/Mastered and leaderboard rules using the bridge above.
 - **Tagged public binaries (small after testing):** attach the portable archive to
   a GitHub pre-release. No public release has been published by this change.
 
-Uncertainty: real XCI import and fresh compilation on a clean player's machine
-need further validation. Requirements are stated rather than treated as tested.
+Uncertainty: real XCI import and a clean machine's full import/gameplay still
+need validation. Fresh licensed SDK downloads and full source compilation remain
+separate developer checks; they are no longer player prerequisites.
 
 Claim the project with a free developer account at <https://recomplauncher.com/dev>.
 GitHub sign-in finds your repositories; after approval the page shows the Verified
