@@ -1,7 +1,5 @@
 # Inksplash3-recomp
 
-<a href="https://recomplauncher.com"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="48"></picture></a>
-
 Native x64 Windows static recompilation of **Splatoon 3 v12.0.0** (base title
 `0100C2500FC20000`, update title `0100C2500FC20800`), built on the MIT-licensed
 [totk-recomp](https://github.com/Muhammad1259-sigma/totk-recomp) runtime and NVN-on-Vulkan renderer.
