@@ -113,6 +113,15 @@ class SetupTests(unittest.TestCase):
         exefs=self.root/'exefs';exefs.mkdir();(exefs/'main').write_bytes(b'NSO0'+bytes(92))
         with self.assertRaisesRegex(ValueError,'wrong-input game.*v12.0.0'):setup.validate_copy(self.root)
 
+    def test_input_in_scratch_is_preserved(self):
+        install=self.root/'install';data=self.root/'data';install.mkdir();data.mkdir()
+        (install/'release-build.txt').write_text('runtime-v1')
+        source=data/'importing/game.nup';source.parent.mkdir();source.write_bytes(b'player copy')
+        args=argparse.Namespace(**{key:None for key in ('game','update','dlc1','dlc2','dlc3')});args.game=str(source)
+        with self.assertRaisesRegex(ValueError,'wrong-input game'):
+            setup.prepare(args,install,data)
+        self.assertEqual(source.read_bytes(),b'player copy')
+
     def test_current_receipt_works_without_original_copy(self):
         install=self.root/'install';data=self.root/'data';install.mkdir();data.mkdir()
         (install/'release-build.txt').write_text('runtime-v1')

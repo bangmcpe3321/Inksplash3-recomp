@@ -113,6 +113,9 @@ def prepare(args, install, data):
     identities = {}
     for key,value in inputs.items():
         path = Path(value)
+        if (data.is_relative_to(path) or any(path.is_relative_to(data/name)
+                for name in ('importing','game.previous','cache')) or path == data/'prepared.json'):
+            wrong(key,'Choose a copy outside this setup scratch/cache folder.')
         if not path.exists(): wrong(key, 'This path no longer exists. Choose your copy again.')
         info = path.stat()
         # Only the first setup imports/hashes content. Play never walks the asset tree.
@@ -126,6 +129,10 @@ def prepare(args, install, data):
             build/'img/sdk.bin',build/'img/sdk.json']
     if previous.get('build') == version and unchanged and all(p.is_file() for p in done):
         progress(1,'Already built'); return
+    for key in ('prod_keys','title_keys'):
+        value=getattr(args,key,None)
+        if value and any(Path(value).resolve().is_relative_to(data/name) for name in ('importing','game.previous','cache')):
+            wrong(key.split('_')[0],'Choose the keys outside this setup scratch/cache folder.')
     vswhere=Path(os.environ.get('ProgramFiles(x86)',r'C:\Program Files (x86)'))/'Microsoft Visual Studio/Installer/vswhere.exe'
     if not vswhere.is_file():
         raise RuntimeError('Install Visual Studio C++ Build Tools with Clang and the Windows SDK, then run setup again. Setup never installs system software.')
